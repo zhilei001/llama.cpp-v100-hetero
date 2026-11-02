@@ -1,3 +1,4 @@
+#include <mutex>
 #include "llama-model.h"
 
 #include "llama-arch.h"
@@ -403,6 +404,40 @@ bool attn_kv_overlap_3card(const llama_hparams & hparams, const llama_model & mo
         && hparams.n_embd_head_k(il) == hparams.n_embd_head_v(il);
 }
 
+
+// [local patch asym-block-split 2026-10-26] per-block tensor split for asymmetric GPUs (e.g. 32GB + 16GB).
+// Full-attention layers (Q/K/V/O + KV cache) use LLAMA_TS_ATTN, recurrent layers (GDN projections, ssm_* and
+// their state) use LLAMA_TS_RECR, everything else (FFN, output) keeps --tensor-split. The attention block and the
+// FFN block are each reduced across devices at their end and both start from a replicated input, so the two may
+// use different proportions as long as each block is consistent. Unset variables keep the original behaviour.
+static const float * llama_ts_env(const char * name, size_t n_dev) {
+    static std::mutex mtx;
+    static std::map<std::string, std::vector<float>> cache;
+    std::lock_guard<std::mutex> lock(mtx);
+    auto it = cache.find(name);
+    if (it == cache.end()) {
+        std::vector<float> v;
+        if (const char * e = getenv(name)) {
+            std::string str(e);
+            size_t pos = 0;
+            while (pos <= str.size()) {
+                const size_t next = str.find(',', pos);
+                const std::string tok = str.substr(pos, next == std::string::npos ? std::string::npos : next - pos);
+                if (!tok.empty()) {
+                    v.push_back(std::stof(tok));
+                }
+                if (next == std::string::npos) {
+                    break;
+                }
+                pos = next + 1;
+            }
+            LLAMA_LOG_INFO("%s: %s = %s\n", __func__, name, e);
+        }
+        it = cache.emplace(name, v).first;
+    }
+    return it->second.size() == n_dev ? it->second.data() : nullptr;
+}
+
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata) {
     const llama_meta_device_get_split_state_userdata * ud = (const llama_meta_device_get_split_state_userdata *) userdata;
     const llama_hparams & hparams = ud->model->hparams;
@@ -470,8 +505,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
     // per-device share of ne elements, cut at multiples of g, with the device order rotated by `rotation`:
     // the slices of every split tensor below, and what the MTP block compares to pick its rotation
-    auto split_units = [&](const int64_t ne, const int64_t g, const size_t rotation) -> std::vector<int64_t> {
-        const float * tensor_split = ud->model->tensor_split();
+    auto split_units = [&](const int64_t ne, const int64_t g, const size_t rotation,
+                           const float * ts_override = nullptr) -> std::vector<int64_t> {
+        const float * tensor_split = ts_override != nullptr ? ts_override : ud->model->tensor_split();
         std::vector<float> tensor_split_scan;
         tensor_split_scan.reserve(ud->n_devices);
         for (size_t j = 0; j < ud->n_devices; j++) {
@@ -1083,11 +1119,20 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return split_state;
         }
         GGML_ASSERT(segments.size() <= GGML_BACKEND_META_MAX_SEGMENTS);
+        // [local patch asym-block-split] pick the proportions of the block this tensor belongs to
+        const float * ts_block = nullptr;
+        {
+            const bool is_layer = tensor_name.rfind("blk.", 0) == 0 || tensor_name.rfind("cache_", 0) == 0;
+            const bool is_ffn   = tensor_name.find(".ffn_") != std::string::npos;
+            if (is_layer && !is_ffn && tc.il < hparams.n_layer_all) {
+                ts_block = llama_ts_env(hparams.is_recr(tc.il) ? "LLAMA_TS_RECR" : "LLAMA_TS_ATTN", ud->n_devices);
+            }
+        }
         for (size_t is = 0; is < segments.size(); is++) {
             const int64_t  ne_s = segments[is].first;
             const uint32_t nr_s = segments[is].second;
             const int64_t  g_s  = granularity[is];
-            const std::vector<int64_t> ne_dev = split_units(ne_s, g_s, tc.rotation);
+            const std::vector<int64_t> ne_dev = split_units(ne_s, g_s, tc.rotation, ts_block);
             for (size_t j = 0; j < ud->n_devices; j++) {
                 split_state.ne[is*ud->n_devices + j] = ne_dev[j];
             }
