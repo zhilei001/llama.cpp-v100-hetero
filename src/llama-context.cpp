@@ -4292,7 +4292,10 @@ llm_graph_params llama_context::graph_params(
     bool fa_assist = false;
     // decode-sized batches never take the assist path (meta gate on the Q rows), keep them unmarked
     // so their graphs are not rebuilt when a conversation crosses the threshold
-    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && model.get_split_state_ud.n_devices == 6 && ubatch.n_seqs == 1 &&
+    // 2 devices: the 32 GB + 16 GB layout, where one card holds every KV head (LLAMA_TS_ATTN=48,0); the meta
+    // backend only shares a layer when exactly one card owns heads, otherwise the node stays plain
+    const uint32_t n_dev_assist = model.get_split_state_ud.n_devices;
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && (n_dev_assist == 6 || n_dev_assist == 2) && ubatch.n_seqs == 1 &&
             ubatch.n_tokens >= GGML_BACKEND_META_ASSIST_MIN_Q) {
         uint32_t n_kv = 0;
         if (memory && ubatch.n_seqs_unq > 0) {

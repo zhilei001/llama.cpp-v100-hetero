@@ -2191,6 +2191,14 @@ static size_t ggml_backend_cuda_assist_workspace_size(int q_pad, int heads_q) {
     }
 }
 
+static size_t ggml_backend_cuda_assist_workspace_size_kv(int q_pad, int heads_q, int heads_kv) {
+    if constexpr (GGML_CUDA_SM70_D256_COMPILED) {
+        return ggml_cuda_sm70_d256_assist_workspace_size_kv(q_pad, heads_q, heads_kv);
+    } else {
+        return 0;
+    }
+}
+
 static bool ggml_backend_cuda_assist_scratch_layout(const ggml_tensor * dst, ggml_backend_meta_assist_scratch * layout) {
     if constexpr (GGML_CUDA_SM70_D256_COMPILED) {
         return ggml_cuda_sm70_d256_assist_scratch_layout(dst, layout);
@@ -12636,6 +12644,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_assist_workspace_size") == 0) {
         return (void *)ggml_backend_cuda_assist_workspace_size;
+    }
+    if (strcmp(name, "ggml_backend_cuda_assist_workspace_size_kv") == 0) {
+        return (void *)ggml_backend_cuda_assist_workspace_size_kv;
     }
     if (strcmp(name, "ggml_backend_cuda_assist_scratch_layout") == 0) {
         return (void *)ggml_backend_cuda_assist_scratch_layout;

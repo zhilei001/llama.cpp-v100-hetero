@@ -19,5 +19,6 @@ void   ggml_cuda_flash_attn_ext_sm70_d256(ggml_backend_cuda_context & ctx, ggml_
 // Assist: the idle rank (role 1) pulls and attends the owner's KV tail [s, kv_end) on its own
 // device, the owner rank (role 0) merges the result in its FA launcher. See ggml-backend.h.
 size_t ggml_cuda_sm70_d256_assist_workspace_size(int q_pad, int heads_q);
+size_t ggml_cuda_sm70_d256_assist_workspace_size_kv(int q_pad, int heads_q, int heads_kv);
 bool   ggml_cuda_sm70_d256_assist_run(void * backend, const struct ggml_backend_meta_assist_rank * desc);
 bool   ggml_cuda_sm70_d256_assist_scratch_layout(const struct ggml_tensor * dst, struct ggml_backend_meta_assist_scratch * layout);

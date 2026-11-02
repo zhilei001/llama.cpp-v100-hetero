@@ -3526,6 +3526,7 @@ struct ggml_backend_meta_assist_layer {
     int64_t q_len     = 0;
     int     q_pad     = 0;
     int     heads_q   = 0;
+    int     heads_kv  = 1;  // KV heads of every owner: 1 in the 6-card layout, all of them in the 2-card layout
     int64_t kv_view   = 0;
     int     kv_type   = GGML_TYPE_F16;
     float   scale     = 1.0f;
@@ -3594,6 +3595,10 @@ static uint32_t * ggml_backend_meta_assist_gen_idle(const ggml_backend_meta_assi
     return (uint32_t *) (b.base + b.gens_off + (b.n_layers + layer*b.n_backends + owner)*sizeof(uint32_t));
 }
 
+// workspace size of the idle rank for (q_pad, heads_q, heads_kv); the staging and mirror windows grow
+// with the KV heads the idle rank pulls from its owner
+typedef size_t (*ggml_backend_assist_workspace_size_kv_t)(int q_pad, int heads_q, int heads_kv);
+
 // Returns true when the marked FA node can be shared: shapes, types and per-device K/V slices must
 // match the transfer and sync assumptions of the CUDA side.
 static bool ggml_backend_meta_assist_check(
@@ -3602,7 +3607,7 @@ static bool ggml_backend_meta_assist_check(
         int i_node,
         size_t n_backends,
         const ggml_backend_assist_scratch_layout_t scratch_layout,
-        const ggml_backend_assist_workspace_size_t workspace_size,
+        const ggml_backend_assist_workspace_size_kv_t workspace_size,
         ggml_backend_meta_assist_layer & layer) {
     const ggml_tensor * node = cgraph->nodes[i_node];
     if (node->op != GGML_OP_FLASH_ATTN_EXT || !ggml_flash_attn_ext_get_assist_capable(node)) {
@@ -3639,6 +3644,7 @@ static bool ggml_backend_meta_assist_check(
     int idles[8]  = {0};
     int n_owners  = 0;
     int n_idles   = 0;
+    int heads_kv  = 0;
     for (size_t j = 0; j < n_backends; j++) {
         const ggml_tensor * fa_j = plan.nodes[j][i_node];
         GGML_ASSERT(fa_j != nullptr);
@@ -3649,14 +3655,27 @@ static bool ggml_backend_meta_assist_check(
             return false;
         }
         if (k_j->ne[2] > 0) {
-            // a KV head holder: the K/V rows of the per-device slice must be contiguous
-            if (k_j->ne[0] != GGML_META_ASSIST_HEAD_DIM || k_j->ne[1] != k->ne[1] || k_j->ne[2] != 1 || k_j->ne[3] != 1) {
+            // a KV head holder: the K/V rows of the per-device slice must be contiguous. One KV head
+            // (6-card layout), or every KV head of the layer (2-card layout): then a cache row holds
+            // the heads back to back and the idle device pulls whole rows
+            const int64_t hkv = k_j->ne[2];
+            if (heads_kv != 0 && hkv != heads_kv) {
                 return false;
             }
-            if (v_j->ne[0] != GGML_META_ASSIST_HEAD_DIM || v_j->ne[1] != v->ne[1] || v_j->ne[2] != 1 || v_j->ne[3] != 1) {
+            heads_kv = (int) hkv;
+            if (k_j->ne[0] != GGML_META_ASSIST_HEAD_DIM || k_j->ne[1] != k->ne[1] || k_j->ne[3] != 1) {
                 return false;
             }
-            if (k_j->nb[1] != row_bytes || v_j->nb[1] != row_bytes) {
+            if (v_j->ne[0] != GGML_META_ASSIST_HEAD_DIM || v_j->ne[1] != v->ne[1] || v_j->ne[2] != hkv || v_j->ne[3] != 1) {
+                return false;
+            }
+            if (k_j->nb[1] != (size_t) hkv*row_bytes || v_j->nb[1] != (size_t) hkv*row_bytes) {
+                return false;
+            }
+            if (hkv > 1 && (k_j->nb[2] != row_bytes || v_j->nb[2] != row_bytes)) {
+                return false;
+            }
+            if (q_j->ne[2] % hkv != 0) {
                 return false;
             }
             // the idle device pulls the raw K/V bytes with 16 B vector loads
@@ -3671,7 +3690,13 @@ static bool ggml_backend_meta_assist_check(
             idles[n_idles++] = (int) j;
         }
     }
-    if (n_owners != 4 || n_idles != 2) {
+    const bool two_card = n_backends == 2;
+    if (two_card) {
+        // 32 GB + 16 GB: the large card holds every KV head of the layer, the small card none
+        if (n_owners != 1 || n_idles != 1) {
+            return false;
+        }
+    } else if (n_owners != 4 || n_idles != 2 || heads_kv != 1) {
         return false;
     }
 
@@ -3702,8 +3727,16 @@ static bool ggml_backend_meta_assist_check(
         return false;
     }
 
+    if (two_card) {
+        layer.owners[0][0] = owners[0];
+        layer.idle[0]      = idles[0];
+        if (workspace_size(q_pad, (int) heads_q, heads_kv) == 0) {
+            return false;
+        }
+    }
+
     // every idle device serves the two owners of its own group (rank / 3), every owner is served once
-    for (int ii = 0; ii < n_idles; ii++) {
+    for (int ii = 0; ii < n_idles && !two_card; ii++) {
         const int r = idles[ii];
         int n_paired = 0;
         for (int oi = 0; oi < n_owners; oi++) {
@@ -3718,11 +3751,11 @@ static bool ggml_backend_meta_assist_check(
             return false;
         }
         layer.idle[ii] = r;
-        if (workspace_size(q_pad, (int) heads_q) == 0) {
+        if (workspace_size(q_pad, (int) heads_q, heads_kv) == 0) {
             return false;
         }
     }
-    for (int oi = 0; oi < n_owners; oi++) {
+    for (int oi = 0; oi < n_owners && !two_card; oi++) {
         int n_serves = 0;
         for (int ii = 0; ii < n_idles; ii++) {
             if (layer.owners[ii][0] == owners[oi] || layer.owners[ii][1] == owners[oi]) {
@@ -3738,6 +3771,7 @@ static bool ggml_backend_meta_assist_check(
     layer.q_len     = q->ne[1];
     layer.q_pad     = q_pad;
     layer.heads_q   = (int) heads_q;
+    layer.heads_kv  = heads_kv;
     layer.kv_view   = k->ne[1];
     layer.kv_type   = k->type;
     layer.qs_offset = qs_offset;
@@ -3755,13 +3789,13 @@ static bool ggml_backend_meta_assist_build(
         const std::vector<ggml_backend_t> & simple_backends,
         const std::vector<int> & device_ordinal,
         const ggml_backend_assist_scratch_layout_t scratch_layout,
-        const ggml_backend_assist_workspace_size_t workspace_size,
+        const ggml_backend_assist_workspace_size_kv_t workspace_size,
         const std::function<void()> & before_alloc,
         std::vector<ggml_backend_meta_assist_layer> & layers,
         std::vector<int> & at_node) {
     const size_t n_backends = simple_backends.size();
     at_node.assign(cgraph->n_nodes, -1);
-    if (n_backends != 6 || scratch_layout == nullptr || workspace_size == nullptr || device_ordinal.size() != n_backends) {
+    if ((n_backends != 6 && n_backends != 2) || scratch_layout == nullptr || workspace_size == nullptr || device_ordinal.size() != n_backends) {
         return false;
     }
     for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -3788,6 +3822,9 @@ static bool ggml_backend_meta_assist_build(
         for (int ii = 0; ii < GGML_META_ASSIST_N_OWNERS; ii++) {
             for (int jj = 0; jj < GGML_META_ASSIST_N_OWNERS; jj++) {
                 const int o = layer.owners[ii][jj];
+                if (o < 0) {
+                    continue; // 2-card layout: one owner per idle device
+                }
                 for (size_t step = 1; step <= layers.size(); step++) {
                     const size_t lp = (li + layers.size() - step) % layers.size();
                     const auto & prev = layers[lp];
@@ -3814,8 +3851,11 @@ static bool ggml_backend_meta_assist_build(
     for (const auto & layer : layers) {
         rows = std::max(rows, (int64_t) layer.q_pad * layer.heads_q);
         for (int ii = 0; ii < GGML_META_ASSIST_N_OWNERS; ii++) {
+            if (layer.idle[ii] < 0) {
+                continue;
+            }
             work_bytes[layer.idle[ii]] = std::max(work_bytes[layer.idle[ii]],
-                workspace_size(layer.q_pad, layer.heads_q));
+                workspace_size(layer.q_pad, layer.heads_q, layer.heads_kv));
         }
     }
     if (rows <= 0) {
@@ -3888,7 +3928,7 @@ static bool ggml_backend_meta_assist_build(
             d.q_pad    = layer.q_pad;
             d.q_len    = (int32_t) layer.q_len;
             d.heads_q  = layer.heads_q;
-            d.heads_kv = 1;
+            d.heads_kv = layer.heads_kv;
             d.batch    = 1;
             d.kv_view  = (int32_t) layer.kv_view;
             d.kv_window = GGML_BACKEND_META_ASSIST_KV_WINDOW;
@@ -3896,9 +3936,12 @@ static bool ggml_backend_meta_assist_build(
             d.scale    = layer.scale;
 
             if (i_idle >= 0) {
-                // idle device: it serves the two owners of its group
+                // idle device: it serves the two owners of its group (one owner in the 2-card layout)
                 d.role     = 1;
-                d.n_owners = GGML_META_ASSIST_N_OWNERS;
+                d.n_owners = 0;
+                for (int jj = 0; jj < GGML_META_ASSIST_N_OWNERS; jj++) {
+                    d.n_owners += layer.owners[i_idle][jj] >= 0 ? 1 : 0;
+                }
                 d.split_local = ggml_backend_meta_assist_split_at(bufs[j], slot);
                 d.mask_is_range   = true;
 
@@ -3911,7 +3954,7 @@ static bool ggml_backend_meta_assist_build(
                 d.work       = bufs[j].base + bufs[j].work_off;
                 d.work_bytes = bufs[j].work_bytes;
 
-                for (int jj = 0; jj < GGML_META_ASSIST_N_OWNERS; jj++) {
+                for (int jj = 0; jj < d.n_owners; jj++) {
                     const int o = layer.owners[i_idle][jj];
                     const ggml_tensor * fa_o = plan.nodes[o][layer.i_node];
                     d.owners[jj]   = o;
@@ -4472,7 +4515,7 @@ struct ggml_backend_meta_context {
     // ordinals must be available for a plan to take the assist path.
     ggml_backend_set_assist_t            assist_set            = nullptr;
     ggml_backend_assist_run_t            assist_run            = nullptr;
-    ggml_backend_assist_workspace_size_t assist_workspace_size = nullptr;
+    ggml_backend_assist_workspace_size_kv_t assist_workspace_size = nullptr;
     ggml_backend_assist_scratch_layout_t assist_scratch_layout = nullptr;
     std::vector<int>                     device_ordinal;
 
@@ -4583,7 +4626,7 @@ struct ggml_backend_meta_context {
             ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0]));
             assist_set            = (ggml_backend_set_assist_t)            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_assist");
             assist_run            = (ggml_backend_assist_run_t)            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_assist_run");
-            assist_workspace_size = (ggml_backend_assist_workspace_size_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_assist_workspace_size");
+            assist_workspace_size = (ggml_backend_assist_workspace_size_kv_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_assist_workspace_size_kv");
             assist_scratch_layout = (ggml_backend_assist_scratch_layout_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_assist_scratch_layout");
             ggml_backend_device_ordinal_t get_device_ordinal = (ggml_backend_device_ordinal_t)
                 ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_get_device_ordinal");

@@ -927,11 +927,13 @@ struct sm70_d256_assist_workspace {
     int q_blocks;      // q_pad / SM70_D256_BLOCK_M
 };
 
-static sm70_d256_assist_workspace sm70_d256_assist_get_workspace(int q_pad, int heads_q, int kv_type) {
+// heads_kv: the KV heads the idle rank pulls from its owner (1 in the 6-card layout, every KV head of
+// the layer in the 2-card layout); a staged row holds them back to back, the mirror is [head][row][D]
+static sm70_d256_assist_workspace sm70_d256_assist_get_workspace(int q_pad, int heads_q, int kv_type, int heads_kv = 1) {
     sm70_d256_assist_workspace w = {};
     const size_t row_bytes = ggml_row_size((enum ggml_type) kv_type, SM70_D256_D);
-    const size_t staging = (size_t) SM70_D256_KV_WINDOW * row_bytes;
-    const size_t mirror = (size_t) SM70_D256_KV_WINDOW * SM70_D256_D * sizeof(half);
+    const size_t staging = (size_t) SM70_D256_KV_WINDOW * row_bytes * heads_kv;
+    const size_t mirror = (size_t) SM70_D256_KV_WINDOW * SM70_D256_D * sizeof(half) * heads_kv;
     w.rows = (int64_t) q_pad * heads_q;
     w.q_pad = q_pad;
     w.q_blocks = q_pad / SM70_D256_BLOCK_M;
@@ -957,16 +959,24 @@ size_t ggml_cuda_sm70_d256_assist_workspace_size(int q_pad, int heads_q) {
     return sm70_d256_assist_get_workspace(q_pad, heads_q, GGML_TYPE_Q8_0).total;
 }
 
+size_t ggml_cuda_sm70_d256_assist_workspace_size_kv(int q_pad, int heads_q, int heads_kv) {
+    if (heads_kv < 1 || heads_q % heads_kv != 0) {
+        return 0;
+    }
+    return sm70_d256_assist_get_workspace(q_pad, heads_q, GGML_TYPE_Q8_0, heads_kv).total;
+}
+
 // One window of the q8_0/q4_0 staging rows -> the local f16 mirror. `src` is the staging base,
 // shifted back by the window start so the kernel row indices stay global (as in the owner's
 // windowed path); rows outside the device-side split range [*kv_lo, *kv_limit) are skipped.
 template <ggml_type type>
 static void sm70_d256_dequant_staging_window(
         const char * src, half * dst, const int * kv_lo, const int * kv_limit,
-        const int win_lo, const int win_rows, const int64_t row_bytes, cudaStream_t stream) {
-    const dim3 grid((unsigned) ((win_rows + 7) / 8), 1, 1);
+        const int win_lo, const int win_rows, const int64_t row_bytes, const int heads_kv, cudaStream_t stream) {
+    // staged rows hold heads_kv heads back to back; the mirror is [head][win_rows][D]
+    const dim3 grid((unsigned) ((win_rows + 7) / 8), (unsigned) heads_kv, 1);
     sm70_d256_dequant_rows<type><<<grid, 256, 0, stream>>>(
-        src, dst, SM70_D256_D, 1, row_bytes, 0, 0, kv_lo, kv_limit, win_lo, win_rows);
+        src, dst, SM70_D256_D, heads_kv, row_bytes * heads_kv, row_bytes, 0, kv_lo, kv_limit, win_lo, win_rows);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -974,7 +984,8 @@ bool ggml_cuda_sm70_d256_assist_run(void * backend, const ggml_backend_meta_assi
     if (backend == nullptr || d == nullptr || d->role != 1 || d->work == nullptr) {
         return false;
     }
-    if (d->n_owners < 1 || d->n_owners > 2 || d->batch != 1 || d->heads_kv != 1 || d->mask == nullptr || !d->mask_is_range) {
+    if (d->n_owners < 1 || d->n_owners > 2 || d->batch != 1 || d->heads_kv < 1 || d->heads_q % d->heads_kv != 0 ||
+            d->mask == nullptr || !d->mask_is_range) {
         return false;
     }
     if (d->q_len < GGML_BACKEND_META_ASSIST_MIN_Q || d->kv_view < GGML_BACKEND_META_ASSIST_MIN_KV) {
@@ -1000,7 +1011,7 @@ bool ggml_cuda_sm70_d256_assist_run(void * backend, const ggml_backend_meta_assi
     ggml_cuda_set_device(ctx->device);
     cudaStream_t stream = ctx->stream();
 
-    const sm70_d256_assist_workspace w = sm70_d256_assist_get_workspace(d->q_pad, d->heads_q, d->kv_type);
+    const sm70_d256_assist_workspace w = sm70_d256_assist_get_workspace(d->q_pad, d->heads_q, d->kv_type, d->heads_kv);
     GGML_ASSERT(d->work_bytes >= w.total);
     GGML_ASSERT((uintptr_t) d->work % 128 == 0);
 
@@ -1018,12 +1029,14 @@ bool ggml_cuda_sm70_d256_assist_run(void * backend, const ggml_backend_meta_assi
     float * const win_sum = (float *) (work + w.win_sum);
 
     const int64_t row_bytes = ggml_row_size((enum ggml_type) d->kv_type, SM70_D256_D);
+    // a cache row of the owner: its KV heads back to back
+    const int64_t kv_row_bytes = row_bytes * d->heads_kv;
     const int64_t qs_bytes = (int64_t) d->heads_q * d->q_pad * SM70_D256_D * sizeof(half);
     const int n_win = (int) ((d->kv_view + SM70_D256_KV_WINDOW - 1) / SM70_D256_KV_WINDOW);
     const unsigned n_merge = (unsigned) ((w.rows
         + FLASH_NAMESPACE::kWindowMergeRowsPerCta - 1)
         / FLASH_NAMESPACE::kWindowMergeRowsPerCta);
-    const unsigned fetch_blocks = (unsigned) (((int64_t) SM70_D256_KV_WINDOW * (row_bytes / 16) + 255) / 256);
+    const unsigned fetch_blocks = (unsigned) std::min<int64_t>(((int64_t) SM70_D256_KV_WINDOW * (kv_row_bytes / 16) + 255) / 256, 65535);
     const unsigned clear_blocks = (unsigned) std::min<int64_t>((w.rows * SM70_D256_D + 255) / 256, 65535);
 
     // Two owners are processed back to back on the one stream; the owner cards run in parallel
@@ -1066,23 +1079,23 @@ bool ggml_cuda_sm70_d256_assist_run(void * backend, const ggml_backend_meta_assi
 
             // The owner's raw K/V rows of this window, narrowed to [s, kv_end) by the device.
             sm70_d256_fetch_rows<<<fetch_blocks, 256, 0, stream>>>(
-                (const char *) d->k_src[j], stage_k, split, win_lo, win_rows, (int) row_bytes);
+                (const char *) d->k_src[j], stage_k, split, win_lo, win_rows, (int) kv_row_bytes);
             sm70_d256_fetch_rows<<<fetch_blocks, 256, 0, stream>>>(
-                (const char *) d->v_src[j], stage_v, split, win_lo, win_rows, (int) row_bytes);
+                (const char *) d->v_src[j], stage_v, split, win_lo, win_rows, (int) kv_row_bytes);
             CUDA_CHECK(cudaGetLastError());
 
             const int * const kv_lo = &split->s;
             const int * const kv_hi = &split->kv_end;
             if (d->kv_type == GGML_TYPE_Q8_0) {
                 sm70_d256_dequant_staging_window<GGML_TYPE_Q8_0>(
-                    stage_k - win_lo * row_bytes, mirror_k, kv_lo, kv_hi, win_lo, win_rows, row_bytes, stream);
+                    stage_k - win_lo * kv_row_bytes, mirror_k, kv_lo, kv_hi, win_lo, win_rows, row_bytes, d->heads_kv, stream);
                 sm70_d256_dequant_staging_window<GGML_TYPE_Q8_0>(
-                    stage_v - win_lo * row_bytes, mirror_v, kv_lo, kv_hi, win_lo, win_rows, row_bytes, stream);
+                    stage_v - win_lo * kv_row_bytes, mirror_v, kv_lo, kv_hi, win_lo, win_rows, row_bytes, d->heads_kv, stream);
             } else {
                 sm70_d256_dequant_staging_window<GGML_TYPE_Q4_0>(
-                    stage_k - win_lo * row_bytes, mirror_k, kv_lo, kv_hi, win_lo, win_rows, row_bytes, stream);
+                    stage_k - win_lo * kv_row_bytes, mirror_k, kv_lo, kv_hi, win_lo, win_rows, row_bytes, d->heads_kv, stream);
                 sm70_d256_dequant_staging_window<GGML_TYPE_Q4_0>(
-                    stage_v - win_lo * row_bytes, mirror_v, kv_lo, kv_hi, win_lo, win_rows, row_bytes, stream);
+                    stage_v - win_lo * kv_row_bytes, mirror_v, kv_lo, kv_hi, win_lo, win_rows, row_bytes, d->heads_kv, stream);
             }
 
             const half * const K_win = mirror_k - win_lo * SM70_D256_D;
