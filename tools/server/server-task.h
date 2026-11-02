@@ -1,5 +1,8 @@
 #pragma once
 
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include "common.h"
 #include "llama.h"
 
@@ -653,7 +656,33 @@ struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
+        disk_init();
     }
+
+    ~server_prompt_cache();
+
+    // [local patch prompt-cache-disk 2026-10-27] SSD tier, see server-task.cpp
+    struct disk_entry {
+        std::string   path;
+        server_tokens tokens;
+        size_t        bytes   = 0;
+        int64_t       last_us = 0;
+    };
+    std::string disk_dir;
+    std::string disk_tag;
+    size_t      disk_limit = 0;
+    std::list<disk_entry> disk_index;
+    std::list<std::pair<std::string, server_prompt_cache_state>> disk_pending;
+    std::mutex              disk_mtx;
+    std::condition_variable disk_cv;
+    std::thread             disk_thread;
+    bool                    disk_stop = false;
+    bool                    disk_busy = false;      // the writer holds one entry outside disk_pending
+    server_tokens           disk_busy_tokens;
+
+    void disk_init();
+    void disk_worker();
+    void spill_front();
 
     std::list<server_prompt_cache_state> states;
 

@@ -1699,6 +1699,91 @@ json server_task_result_apply_lora::to_json() {
 //
 // server_prompt_cache
 //
+
+// ---------------------------------------------------------------------------------------------
+// [local patch prompt-cache-disk 2026-10-27] SSD tier for the prompt cache: file format helpers.
+// ---------------------------------------------------------------------------------------------
+#include <algorithm>
+#include <cstring>
+#include <filesystem>
+static const uint32_t PCD_MAGIC = 0x31444350; // "PCD1"
+template <class T> static void pcd_put(FILE * f, const T & v) { fwrite(&v, sizeof(T), 1, f); }
+static void pcd_put_vec(FILE * f, const void * p, uint64_t n) { pcd_put(f, n); if (n) { fwrite(p, 1, n, f); } }
+template <class T> static bool pcd_get(FILE * f, T & v) { return fread(&v, sizeof(T), 1, f) == 1; }
+static bool pcd_get_vec(FILE * f, std::vector<uint8_t> & v) {
+    uint64_t n = 0;
+    if (!pcd_get(f, n) || n > (1ull << 36)) { return false; }
+    v.resize(n);
+    return n == 0 || fread(v.data(), 1, n, f) == n;
+}
+static bool pcd_read_head(FILE * f, const std::string & tag, bool & has_mtmd, llama_tokens & packed) {
+    uint32_t magic = 0;
+    if (!pcd_get(f, magic) || magic != PCD_MAGIC) { return false; }
+    std::vector<uint8_t> t;
+    if (!pcd_get_vec(f, t) || std::string(t.begin(), t.end()) != tag) { return false; }
+    uint8_t m = 0;
+    if (!pcd_get(f, m)) { return false; }
+    has_mtmd = m != 0;
+    std::vector<uint8_t> p;
+    if (!pcd_get_vec(f, p) || p.size() % sizeof(llama_token) != 0) { return false; }
+    packed.resize(p.size() / sizeof(llama_token));
+    if (!p.empty()) { memcpy(packed.data(), p.data(), p.size()); }
+    return true;
+}
+static bool pcd_write(const std::string & path, const std::string & tag, const server_prompt_cache_state & s) {
+    const std::string tmp = path + ".tmp";
+    FILE * f = fopen(tmp.c_str(), "wb");
+    if (!f) { return false; }
+    pcd_put(f, PCD_MAGIC);
+    pcd_put_vec(f, tag.data(), tag.size());
+    pcd_put(f, (uint8_t) s.prompt.tokens.has_mtmd);
+    std::vector<char> packed = s.prompt.tokens.serialize();
+    packed.resize((packed.size() + sizeof(llama_token) - 1) / sizeof(llama_token) * sizeof(llama_token), 0); // deserialize() takes llama_tokens
+    pcd_put_vec(f, packed.data(), packed.size());
+    pcd_put(f, (uint32_t) s.prompt.checkpoints.size());
+    for (const auto & ck : s.prompt.checkpoints) {
+        pcd_put(f, (int64_t) ck.n_tokens);
+        pcd_put(f, (int32_t) ck.id_task);
+        pcd_put(f, (int32_t) ck.pos_min);
+        pcd_put(f, (int32_t) ck.pos_max);
+        pcd_put_vec(f, ck.data_tgt.data(),  ck.data_tgt.size());
+        pcd_put_vec(f, ck.data_dft.data(),  ck.data_dft.size());
+        pcd_put_vec(f, ck.data_spec.data(), ck.data_spec.size());
+    }
+    pcd_put_vec(f, s.data.main.data(), s.data.main.size());
+    pcd_put_vec(f, s.data.drft.data(), s.data.drft.size());
+    const bool ok = fflush(f) == 0 && ferror(f) == 0;
+    fclose(f);
+    if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
+        remove(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+static bool pcd_read(const std::string & path, const std::string & tag, server_prompt_cache_state & s) {
+    FILE * f = fopen(path.c_str(), "rb");
+    if (!f) { return false; }
+    bool has_mtmd = false;
+    llama_tokens packed;
+    bool ok = pcd_read_head(f, tag, has_mtmd, packed);
+    if (ok) {
+        s.prompt.tokens = server_tokens::deserialize(packed, has_mtmd);
+        uint32_t n_ckpt = 0;
+        ok = pcd_get(f, n_ckpt) && n_ckpt < 4096;
+        for (uint32_t i = 0; ok && i < n_ckpt; ++i) {
+            common_prompt_checkpoint ck;
+            int64_t nt = 0; int32_t it = 0, pmin = 0, pmax = 0;
+            ok = pcd_get(f, nt) && pcd_get(f, it) && pcd_get(f, pmin) && pcd_get(f, pmax) &&
+                 pcd_get_vec(f, ck.data_tgt) && pcd_get_vec(f, ck.data_dft) && pcd_get_vec(f, ck.data_spec);
+            ck.n_tokens = nt; ck.id_task = it; ck.pos_min = pmin; ck.pos_max = pmax;
+            if (ok) { s.prompt.checkpoints.push_back(std::move(ck)); }
+        }
+        ok = ok && pcd_get_vec(f, s.data.main) && pcd_get_vec(f, s.data.drft);
+    }
+    fclose(f);
+    return ok;
+}
+
 size_t server_prompt_cache::size() const {
     size_t res = 0;
 
@@ -1764,7 +1849,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
                     states.front().size() / (1024.0 * 1024.0));
 
-            states.pop_front();
+            spill_front();
         }
     }
 
@@ -1833,6 +1918,73 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
     }
 
+    // [local patch prompt-cache-disk] a better match may have been spilled to the SSD tier
+    if (!disk_dir.empty()) {
+        std::string path_best;
+        float fk = f_keep_best;
+        float fs = f_sim_best;
+        {
+            std::unique_lock<std::mutex> lk(disk_mtx);
+            // an entry that was just evicted may still be queued or being written: wait for it (a few seconds)
+            // rather than recompute the whole prompt
+            const auto better = [&](const server_tokens & t) {
+                const int lcp = t.get_common_prefix(tokens_new);
+                const float k = float(lcp) / std::max<size_t>(1, t.size());
+                const float s = float(lcp) / std::max<size_t>(1, tokens_new.size());
+                return k >= 0.25f && fk < k && fs < s;
+            };
+            bool wait = disk_busy && better(disk_busy_tokens);
+            for (auto & p : disk_pending) {
+                wait = wait || better(p.second.prompt.tokens);
+            }
+            if (wait) {
+                const int64_t tw = ggml_time_us();
+                disk_cv.wait(lk, [this]() { return disk_pending.empty() && !disk_busy; });
+                SRV_INF(" - prompt cache disk: waited %.2f s for a pending write\n", (ggml_time_us() - tw) / 1e6);
+            }
+            for (auto & e : disk_index) {
+                const int   lcp = e.tokens.get_common_prefix(tokens_new);
+                const float k   = float(lcp) / std::max<size_t>(1, e.tokens.size());
+                const float s   = float(lcp) / std::max<size_t>(1, tokens_new.size());
+                if (k < 0.25f) {
+                    continue;
+                }
+                if (fk < k && fs < s) {
+                    fk = k; fs = s; path_best = e.path;
+                }
+            }
+        }
+        if (!path_best.empty()) {
+            const int64_t t0 = ggml_time_us();
+            server_prompt_cache_state st;
+            bool ok = false;
+            try {
+                ok = pcd_read(path_best, disk_tag, st);
+            } catch (const std::exception & ex) {
+                SRV_WRN(" - prompt cache disk: read %s failed: %s\n", path_best.c_str(), ex.what());
+            }
+            std::lock_guard<std::mutex> lk(disk_mtx);
+            if (ok) {
+                states.push_back(std::move(st));
+                it_best     = std::prev(states.end());
+                f_keep_best = fk;
+                f_sim_best  = fs;
+                for (auto & e : disk_index) {
+                    if (e.path == path_best) {
+                        e.last_us = ggml_time_us();
+                    }
+                }
+                SRV_INF(" - prompt cache disk hit: %s, f_keep = %.3f, f_sim = %.3f, read %.0f MiB in %.2f s\n", path_best.c_str(),
+                        fk, fs, states.back().size() / (1024.0 * 1024.0), (ggml_time_us() - t0) / 1e6);
+            } else {
+                SRV_WRN(" - prompt cache disk: dropping unreadable entry %s\n", path_best.c_str());
+                disk_index.remove_if([&](const disk_entry & e) { return e.path == path_best; });
+                std::error_code ec;
+                std::filesystem::remove(path_best, ec);
+            }
+        }
+    }
+
     if (it_best != states.end()) {
         SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
 
@@ -1883,7 +2035,7 @@ void server_prompt_cache::update() {
         while (!states.empty() && size() > limit_size) {
             SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
 
-            states.pop_front();
+            spill_front();
         }
     }
 
@@ -1898,7 +2050,7 @@ void server_prompt_cache::update() {
             SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
                     limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
 
-            states.pop_front();
+            spill_front();
         }
     }
 
@@ -1908,5 +2060,152 @@ void server_prompt_cache::update() {
     for (const auto & state : states) {
         SRV_TRC("   - prompt %p: %7d tokens, checkpoints: %2zu, %9.3f MiB\n",
                 (const void *)&state, state.prompt.n_tokens(), state.prompt.checkpoints.size(), state.size() / (1024.0 * 1024.0));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// [local patch prompt-cache-disk 2026-10-27] SSD tier for the prompt cache.
+// Hybrid (recurrent) models can only resume from a context checkpoint; the RAM prompt cache keeps
+// the checkpoints, so instead of dropping its oldest entries we spill them whole to an SSD directory
+// (background thread) and bring the best match back on a miss. Off unless LLAMA_PROMPT_CACHE_DISK_DIR
+// is set. Entries written with another LLAMA_PROMPT_CACHE_DISK_TAG (model / split config) are ignored.
+// ---------------------------------------------------------------------------------------------
+void server_prompt_cache::disk_init() {
+    const char * dir = getenv("LLAMA_PROMPT_CACHE_DISK_DIR");
+    if (dir == nullptr || *dir == '\0') {
+        return;
+    }
+    disk_dir = dir;
+    if (disk_dir.back() != '/') {
+        disk_dir += '/';
+    }
+    const char * mib = getenv("LLAMA_PROMPT_CACHE_DISK_MIB");
+    disk_limit = 1024ull * 1024ull * (size_t) std::max<long long>(1, mib ? atoll(mib) : 32768);
+    const char * tag = getenv("LLAMA_PROMPT_CACHE_DISK_TAG");
+    disk_tag = tag ? tag : "default";
+
+    std::error_code ec;
+    std::filesystem::create_directories(disk_dir, ec);
+    size_t total = 0;
+    for (const auto & de : std::filesystem::directory_iterator(disk_dir, ec)) {
+        const std::string p = de.path().string();
+        if (p.size() > 4 && p.compare(p.size() - 4, 4, ".tmp") == 0) {
+            std::filesystem::remove(de.path(), ec);   // a write that was cut off
+            continue;
+        }
+        if (p.size() < 4 || p.compare(p.size() - 4, 4, ".pcd") != 0) {
+            continue;
+        }
+        FILE * f = fopen(p.c_str(), "rb");
+        if (!f) { continue; }
+        bool has_mtmd = false;
+        llama_tokens packed;
+        const bool ok = pcd_read_head(f, disk_tag, has_mtmd, packed);
+        fclose(f);
+        if (!ok) {
+            SRV_WRN(" - prompt cache disk: ignoring %s (other tag or unreadable)\n", p.c_str());
+            continue;
+        }
+        try {
+            const size_t bytes = std::filesystem::file_size(de.path(), ec);
+            disk_index.push_back({ p, server_tokens::deserialize(packed, has_mtmd), bytes, 0 });
+            total += bytes;
+        } catch (const std::exception & ex) {
+            SRV_WRN(" - prompt cache disk: ignoring %s: %s\n", p.c_str(), ex.what());
+        }
+    }
+    disk_thread = std::thread([this]() { disk_worker(); });
+    SRV_INF(" - prompt cache disk tier: dir = %s, limit = %.0f MiB, tag = %s, %zu entries (%.0f MiB) indexed\n",
+            disk_dir.c_str(), disk_limit / (1024.0 * 1024.0), disk_tag.c_str(), disk_index.size(), total / (1024.0 * 1024.0));
+}
+
+server_prompt_cache::~server_prompt_cache() {
+    if (disk_thread.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(disk_mtx);
+            disk_stop = true;
+        }
+        disk_cv.notify_all();
+        disk_thread.join();
+    }
+}
+
+void server_prompt_cache::spill_front() {
+    if (states.empty()) {
+        return;
+    }
+    if (disk_dir.empty()) {
+        states.pop_front();
+        return;
+    }
+    std::lock_guard<std::mutex> lk(disk_mtx);
+    if (disk_pending.size() >= 1 && disk_busy) {
+        // the writer is behind (one being written, one queued): dropping keeps host memory bounded
+        SRV_WRN("%s", " - prompt cache disk: writer busy, dropping entry\n");
+        states.pop_front();
+        return;
+    }
+    const std::string path = disk_dir + std::to_string(ggml_time_us()) + "-" + std::to_string(states.front().prompt.n_tokens()) + ".pcd";
+    disk_pending.emplace_back(path, std::move(states.front()));
+    states.pop_front();
+    disk_cv.notify_all();
+}
+
+void server_prompt_cache::disk_worker() {
+    std::unique_lock<std::mutex> lk(disk_mtx);
+    while (true) {
+        disk_cv.wait(lk, [this]() { return disk_stop || !disk_pending.empty(); });
+        if (disk_pending.empty()) {
+            break;   // disk_stop and nothing left to write
+        }
+        auto job = std::move(disk_pending.front());
+        disk_pending.pop_front();
+        disk_busy        = true;
+        disk_busy_tokens = job.second.prompt.tokens.clone();
+        lk.unlock();
+
+        const int64_t t0 = ggml_time_us();
+        bool ok = false;
+        try {
+            ok = pcd_write(job.first, disk_tag, job.second);
+        } catch (const std::exception & ex) {
+            SRV_WRN(" - prompt cache disk: write failed: %s\n", ex.what());
+        }
+        std::error_code ec;
+        const size_t bytes = ok ? std::filesystem::file_size(job.first, ec) : 0;
+
+        lk.lock();
+        if (ok) {
+            // an older, shorter copy of the same conversation is now obsolete
+            for (auto it = disk_index.begin(); it != disk_index.end();) {
+                const size_t lcp = it->tokens.get_common_prefix(job.second.prompt.tokens);
+                if (lcp == it->tokens.size()) {
+                    std::filesystem::remove(it->path, ec);
+                    it = disk_index.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            disk_index.push_back({ job.first, job.second.prompt.tokens.clone(), bytes, ggml_time_us() });
+            size_t total = 0;
+            for (const auto & e : disk_index) {
+                total += e.bytes;
+            }
+            while (total > disk_limit && disk_index.size() > 1) {
+                auto oldest = std::min_element(disk_index.begin(), disk_index.end(),
+                        [](const disk_entry & a, const disk_entry & b) { return a.last_us < b.last_us; });
+                total -= oldest->bytes;
+                std::filesystem::remove(oldest->path, ec);
+                disk_index.erase(oldest);
+            }
+            SRV_INF(" - prompt cache disk: wrote %s (%.0f MiB, %d tokens) in %.2f s, %zu entries / %.0f MiB on disk\n",
+                    job.first.c_str(), bytes / (1024.0 * 1024.0), job.second.prompt.n_tokens(), (ggml_time_us() - t0) / 1e6,
+                    disk_index.size(), total / (1024.0 * 1024.0));
+        } else {
+            SRV_WRN(" - prompt cache disk: could not write %s\n", job.first.c_str());
+        }
+        disk_busy = false;
+        disk_busy_tokens.clear();
+        disk_cv.notify_all();   // load() may be waiting for this write
     }
 }
