@@ -1,5 +1,8 @@
 # llama.cpp-v100
 
+
+> **This fork (llama.cpp-v100-hetero)** adds **32 GB + 16 GB mixed dual-card** support on top of 2.0.1.1 (per-block split, two-card attention assist, SSD prompt-cache tier); long-context prefill up to 40% faster. Details and measurements: [docs/v100/hetero-32g16g.md](docs/v100/hetero-32g16g.md#english). The upstream README follows.
+
 [简体中文](README.md) | **English** | [AI deployment guide](docs/v100/ai-deploy.en.md) | [27B detail page](docs/v100/27b.en.md) | [Qwen3.8-Flash-Next detail page](docs/v100/moe-2.0.0.en.md) | [Benchmark history](docs/v100/benchmarks.en.md) | [Changelog](CHANGELOG.en.md)
 
 A modified llama.cpp for NVIDIA V100 (SM70). Current version **2.0.1.1** (2026-10-23).

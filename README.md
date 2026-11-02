@@ -1,5 +1,8 @@
 # llama.cpp-v100
 
+
+> **本分支（llama.cpp-v100-hetero）**：在 2.0.1.1 上增加 **32 GB + 16 GB 异构双卡** 支持（按块切分、双卡注意力协助、提示词缓存落盘），长上下文预填充最高快 40%。说明与实测见 [docs/v100/hetero-32g16g.md](docs/v100/hetero-32g16g.md)。以下为原项目 README。
+
 **简体中文** | [English](README.en.md) | [AI 部署指引](docs/v100/ai-deploy.md) | [27B 详情页](docs/v100/27b.md) | [Qwen3.8-Flash-Next 详情页](docs/v100/moe-2.0.0.md) | [历次实测数据](docs/v100/benchmarks.md) | [更新日志](CHANGELOG.md)
 
 面向 NVIDIA V100（SM70）的 llama.cpp 修改版。当前版本 **2.0.1.1**（2026-10-23）。
