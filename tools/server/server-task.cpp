@@ -2179,6 +2179,14 @@ void server_prompt_cache::disk_init() {
             disk_index.size(), total / (1024.0 * 1024.0));
 }
 
+// [local patch cache-flush 2026-11-30] unique file name: <time us>-<seq>-<tokens>.pcd. The shutdown flush queues all
+// entries within the same microsecond, and two conversations of the same length then got the same name (one overwrote
+// the other, found by the CPU flush test). disk_init() reads any *.pcd name, so old files stay valid.
+static std::string pcd_new_path(const std::string & dir, int n_tokens) {
+    static std::atomic<uint64_t> seq{0};
+    return dir + std::to_string(ggml_time_us()) + "-" + std::to_string(seq.fetch_add(1)) + "-" + std::to_string(n_tokens) + ".pcd";
+}
+
 server_prompt_cache::~server_prompt_cache() {
     if (disk_thread.joinable()) {
         // [local patch cache-flush 2026-11-30] a restart used to throw away every conversation held in RAM (up to
@@ -2215,14 +2223,6 @@ server_prompt_cache::~server_prompt_cache() {
         disk_cv.notify_all();
         disk_thread.join();
     }
-}
-
-// [local patch cache-flush 2026-11-30] unique file name: <time us>-<seq>-<tokens>.pcd. The shutdown flush queues all
-// entries within the same microsecond, and two conversations of the same length then got the same name (one overwrote
-// the other, found by the CPU flush test). disk_init() reads any *.pcd name, so old files stay valid.
-static std::string pcd_new_path(const std::string & dir, int n_tokens) {
-    static std::atomic<uint64_t> seq{0};
-    return dir + std::to_string(ggml_time_us()) + "-" + std::to_string(seq.fetch_add(1)) + "-" + std::to_string(n_tokens) + ".pcd";
 }
 
 size_t server_prompt_cache::disk_held_bytes_locked() const {
