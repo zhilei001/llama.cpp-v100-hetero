@@ -3534,6 +3534,19 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
+        // load-dependent draft length (HybridSpec idea): the verify batch costs little extra per token when one
+        // sequence decodes (weight reads dominate) but grows with every draft token when several sequences share
+        // the round, so cap the draft when more than one slot generates. 0 / unset = the --spec-draft-n-max value.
+        // Rejection verification keeps the output distribution unchanged; only the draft length moves.
+        static const int spec_n_max_multi = [] {
+            const char * v = getenv("LLAMA_SPEC_N_MAX_MULTI");
+            return v ? std::max(0, atoi(v)) : 0;
+        }();
+        int n_gen_slots = 0;
+        for (const auto & s : slots) {
+            n_gen_slots += s.state == SLOT_STATE_GENERATING ? 1 : 0;
+        }
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING) {
@@ -3555,7 +3568,10 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                int n_draft_max = slot.get_n_draft_max();
+                if (spec_n_max_multi > 0 && n_gen_slots > 1 && n_draft_max > 0) {
+                    n_draft_max = std::min(n_draft_max, spec_n_max_multi);
+                }
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
