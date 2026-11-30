@@ -1784,6 +1784,22 @@ static bool pcd_read(const std::string & path, const std::string & tag, server_p
     return ok;
 }
 
+// [local patch prompt-cache-value 2026-11-30] value of keeping an entry = estimated recompute cost per GiB.
+// Prefill slows down with length (every 4th layer is full attention): on 201 a long prompt starts at ~950 tok/s
+// and averages ~700 tok/s, so the cost is modelled as n * (1 + n / 200000). GreedyDual-Size: an entry's priority is
+// the clock at insertion plus this value; the lowest priority is evicted and the clock advances to it, so recency
+// still counts but a 120K-token conversation is not thrown out before a 5K-token one of the same age.
+static double pc_value(size_t n_tokens, size_t bytes) {
+    const double n   = (double) n_tokens;
+    const double gib = std::max<double>((double) bytes, 64.0 * 1024.0 * 1024.0) / (1024.0 * 1024.0 * 1024.0);
+    return n * (1.0 + n / 200000.0) / 1000.0 / gib;
+}
+
+std::list<server_prompt_cache_state>::iterator server_prompt_cache::pick_victim() {
+    return std::min_element(states.begin(), states.end(),
+            [](const server_prompt_cache_state & a, const server_prompt_cache_state & b) { return a.h < b.h; });
+}
+
 size_t server_prompt_cache::size() const {
     size_t res = 0;
 
@@ -1846,10 +1862,11 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     if (limit_size > 0) {
         // make room before allocating the new vectors to avoid breaching the limit
         while (!states.empty() && size() + state_size_new > limit_size) {
-            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
-                    states.front().size() / (1024.0 * 1024.0));
+            auto victim = pick_victim();
+            SRV_WRN(" - making room for prompt cache entry, evicting %d tokens (size = %.3f MiB, value = %.2f, clock = %.2f)\n",
+                    victim->prompt.n_tokens(), victim->size() / (1024.0 * 1024.0), victim->h, gds_clock);
 
-            spill_front();
+            spill(victim, "make room");
         }
     }
 
@@ -1882,6 +1899,12 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             /*.drft =*/ std::move(state_data_dft),
         },
     });
+
+    states.back().h = gds_clock + pc_value(prompt.tokens.size(), state_size_new);
+
+    SRV_INF(" - prompt cache: stored %zu tokens (%.0f MiB, value = %.2f), RAM now %zu entries / %.0f MiB of %.0f MiB\n",
+            prompt.tokens.size(), state_size_new / (1024.0 * 1024.0), states.back().h,
+            states.size(), size() / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
 
     return &states.back();
 }
@@ -1918,6 +1941,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
     }
 
+    const char * src = it_best != states.end() ? "ram" : nullptr;
+
     // [local patch prompt-cache-disk] a better match may have been spilled to the SSD tier
     if (!disk_dir.empty()) {
         std::string path_best;
@@ -1925,22 +1950,29 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         float fs = f_sim_best;
         {
             std::unique_lock<std::mutex> lk(disk_mtx);
-            // an entry that was just evicted may still be queued or being written: wait for it (a few seconds)
-            // rather than recompute the whole prompt
             const auto better = [&](const server_tokens & t) {
                 const int lcp = t.get_common_prefix(tokens_new);
                 const float k = float(lcp) / std::max<size_t>(1, t.size());
                 const float s = float(lcp) / std::max<size_t>(1, tokens_new.size());
                 return k >= 0.25f && fk < k && fs < s;
             };
-            bool wait = disk_busy && better(disk_busy_tokens);
-            for (auto & p : disk_pending) {
-                wait = wait || better(p.second.prompt.tokens);
-            }
-            if (wait) {
+            // [local patch prompt-cache-value 2026-11-30] the entry the writer is holding right now cannot be taken
+            // back, so wait only for that one write (a few seconds) rather than recompute the whole prompt
+            if (disk_busy && better(disk_busy_tokens)) {
                 const int64_t tw = ggml_time_us();
-                disk_cv.wait(lk, [this]() { return disk_pending.empty() && !disk_busy; });
-                SRV_INF(" - prompt cache disk: waited %.2f s for a pending write\n", (ggml_time_us() - tw) / 1e6);
+                disk_cv.wait(lk, [&]() { return !(disk_busy && better(disk_busy_tokens)); });
+                SRV_INF(" - prompt cache disk: waited %.2f s for the write in progress\n", (ggml_time_us() - tw) / 1e6);
+            }
+            // [local patch prompt-cache-value 2026-11-30] an entry still queued for the writer is in RAM: take it back
+            // directly instead of waiting for the whole queue to be written and reading it again
+            auto pend_best = disk_pending.end();
+            for (auto pit = disk_pending.begin(); pit != disk_pending.end(); ++pit) {
+                const int   lcp = pit->second.prompt.tokens.get_common_prefix(tokens_new);
+                const float k   = float(lcp) / std::max<size_t>(1, pit->second.prompt.tokens.size());
+                const float s   = float(lcp) / std::max<size_t>(1, tokens_new.size());
+                if (k >= 0.25f && fk < k && fs < s) {
+                    fk = k; fs = s; pend_best = pit;
+                }
             }
             for (auto & e : disk_index) {
                 const int   lcp = e.tokens.get_common_prefix(tokens_new);
@@ -1952,6 +1984,15 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 if (fk < k && fs < s) {
                     fk = k; fs = s; path_best = e.path;
                 }
+            }
+            if (path_best.empty() && pend_best != disk_pending.end()) {
+                states.push_back(std::move(pend_best->second));
+                disk_pending.erase(pend_best);
+                it_best     = std::prev(states.end());
+                f_keep_best = fk;
+                f_sim_best  = fs;
+                src         = "pending";
+                disk_cv.notify_all();   // a spill() waiting for room in the writer queue may proceed
             }
         }
         if (!path_best.empty()) {
@@ -1969,9 +2010,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 it_best     = std::prev(states.end());
                 f_keep_best = fk;
                 f_sim_best  = fs;
+                src         = "disk";
                 for (auto & e : disk_index) {
                     if (e.path == path_best) {
                         e.last_us = ggml_time_us();
+                        e.h       = disk_clock + pc_value(e.tokens.size(), e.bytes);
                     }
                 }
                 SRV_INF(" - prompt cache disk hit: %s, f_keep = %.3f, f_sim = %.3f, read %.0f MiB in %.2f s\n", path_best.c_str(),
@@ -1984,6 +2027,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             }
         }
     }
+
+    // [local patch prompt-cache-value 2026-11-30] one INFO line per lookup so the hit rate can be measured:
+    // ram / pending / disk = restored from that tier, slot = the slot already held most of it, miss = mostly recomputed
+    SRV_INF(" - prompt cache lookup: slot %d, request %zu tokens, slot holds %zu (common %d) -> %s, f_keep = %.3f, f_sim = %.3f, RAM %zu entries / %.0f MiB\n",
+            id_slot, tokens_new.size(), prompt.tokens.size(), lcp_best,
+            src ? src : (f_sim_best >= 0.5f ? "slot" : "miss"), f_keep_best, f_sim_best,
+            states.size(), size() / (1024.0 * 1024.0));
 
     if (it_best != states.end()) {
         SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
@@ -2033,9 +2083,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 void server_prompt_cache::update() {
     if (limit_size > 0) {
         while (!states.empty() && size() > limit_size) {
-            SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
+            auto victim = pick_victim();
+            SRV_WRN(" - cache size limit reached, evicting %d tokens (size = %.3f MiB, value = %.2f)\n",
+                    victim->prompt.n_tokens(), victim->size() / (1024.0 * 1024.0), victim->h);
 
-            spill_front();
+            spill(victim, "size limit");
         }
     }
 
@@ -2047,10 +2099,11 @@ void server_prompt_cache::update() {
 
     if (limit_tokens > 0) {
         while (!states.empty() && n_tokens() > limit_tokens_cur) {
-            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
-                    limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
+            auto victim = pick_victim();
+            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, evicting %d tokens (size = %.3f MiB, value = %.2f)\n",
+                    limit_tokens, limit_tokens_cur, victim->prompt.n_tokens(), victim->size() / (1024.0 * 1024.0), victim->h);
 
-            spill_front();
+            spill(victim, "token limit");
         }
     }
 
@@ -2083,6 +2136,10 @@ void server_prompt_cache::disk_init() {
     disk_limit = 1024ull * 1024ull * (size_t) std::max<long long>(1, mib ? atoll(mib) : 32768);
     const char * tag = getenv("LLAMA_PROMPT_CACHE_DISK_TAG");
     disk_tag = tag ? tag : "default";
+    // [local patch prompt-cache-value 2026-11-30] RAM allowed for entries waiting for the writer (queued + being
+    // written). When it is full, spill() waits for the writer instead of dropping the entry.
+    const char * slack = getenv("LLAMA_PROMPT_CACHE_DISK_SLACK_MIB");
+    disk_slack = 1024ull * 1024ull * (size_t) std::max<long long>(1, slack ? atoll(slack) : 12288);
 
     std::error_code ec;
     std::filesystem::create_directories(disk_dir, ec);
@@ -2109,14 +2166,16 @@ void server_prompt_cache::disk_init() {
         try {
             const size_t bytes = std::filesystem::file_size(de.path(), ec);
             disk_index.push_back({ p, server_tokens::deserialize(packed, has_mtmd), bytes, 0 });
+            disk_index.back().h = pc_value(disk_index.back().tokens.size(), bytes);
             total += bytes;
         } catch (const std::exception & ex) {
             SRV_WRN(" - prompt cache disk: ignoring %s: %s\n", p.c_str(), ex.what());
         }
     }
     disk_thread = std::thread([this]() { disk_worker(); });
-    SRV_INF(" - prompt cache disk tier: dir = %s, limit = %.0f MiB, tag = %s, %zu entries (%.0f MiB) indexed\n",
-            disk_dir.c_str(), disk_limit / (1024.0 * 1024.0), disk_tag.c_str(), disk_index.size(), total / (1024.0 * 1024.0));
+    SRV_INF(" - prompt cache disk tier: dir = %s, limit = %.0f MiB, writer queue = %.0f MiB, tag = %s, %zu entries (%.0f MiB) indexed\n",
+            disk_dir.c_str(), disk_limit / (1024.0 * 1024.0), disk_slack / (1024.0 * 1024.0), disk_tag.c_str(),
+            disk_index.size(), total / (1024.0 * 1024.0));
 }
 
 server_prompt_cache::~server_prompt_cache() {
@@ -2130,24 +2189,43 @@ server_prompt_cache::~server_prompt_cache() {
     }
 }
 
-void server_prompt_cache::spill_front() {
-    if (states.empty()) {
+size_t server_prompt_cache::disk_held_bytes_locked() const {
+    size_t res = disk_busy_bytes;
+    for (const auto & p : disk_pending) {
+        res += p.second.size();
+    }
+    return res;
+}
+
+// [local patch prompt-cache-value 2026-11-30] move an evicted entry to the disk tier. The old spill_front() dropped
+// the entry whenever the writer was behind (3 conversations lost on 11-30 in 11.5 h); now it waits for the writer
+// until the entry fits in the writer queue (disk_slack). A wait of a few seconds is far cheaper than recomputing a
+// 100K-token conversation (2-3 minutes). Without a disk tier the entry is discarded, as before.
+void server_prompt_cache::spill(std::list<server_prompt_cache_state>::iterator it, const char * why) {
+    if (it == states.end()) {
         return;
     }
+    gds_clock = std::max(gds_clock, it->h);
     if (disk_dir.empty()) {
-        states.pop_front();
+        SRV_WRN(" - prompt cache: no disk tier, discarding %d tokens (%s)\n", it->prompt.n_tokens(), why);
+        states.erase(it);
         return;
     }
-    std::lock_guard<std::mutex> lk(disk_mtx);
-    if (disk_pending.size() >= 1 && disk_busy) {
-        // the writer is behind (one being written, one queued): dropping keeps host memory bounded
-        SRV_WRN("%s", " - prompt cache disk: writer busy, dropping entry\n");
-        states.pop_front();
-        return;
+    const size_t sz = it->size();
+    std::unique_lock<std::mutex> lk(disk_mtx);
+    const auto fits = [&]() {
+        const size_t held = disk_held_bytes_locked();
+        return disk_stop || held == 0 || held + sz <= disk_slack;
+    };
+    if (!fits()) {
+        const int64_t tw = ggml_time_us();
+        disk_cv.wait(lk, fits);
+        SRV_WRN(" - prompt cache disk: writer behind, waited %.2f s instead of dropping %d tokens (%s)\n",
+                (ggml_time_us() - tw) / 1e6, it->prompt.n_tokens(), why);
     }
-    const std::string path = disk_dir + std::to_string(ggml_time_us()) + "-" + std::to_string(states.front().prompt.n_tokens()) + ".pcd";
-    disk_pending.emplace_back(path, std::move(states.front()));
-    states.pop_front();
+    const std::string path = disk_dir + std::to_string(ggml_time_us()) + "-" + std::to_string(it->prompt.n_tokens()) + ".pcd";
+    disk_pending.emplace_back(path, std::move(*it));
+    states.erase(it);
     disk_cv.notify_all();
 }
 
@@ -2161,6 +2239,7 @@ void server_prompt_cache::disk_worker() {
         auto job = std::move(disk_pending.front());
         disk_pending.pop_front();
         disk_busy        = true;
+        disk_busy_bytes  = job.second.size();
         disk_busy_tokens = job.second.prompt.tokens.clone();
         lk.unlock();
 
@@ -2187,16 +2266,22 @@ void server_prompt_cache::disk_worker() {
                 }
             }
             disk_index.push_back({ job.first, job.second.prompt.tokens.clone(), bytes, ggml_time_us() });
+            disk_index.back().h = disk_clock + pc_value(job.second.prompt.tokens.size(), bytes);
             size_t total = 0;
             for (const auto & e : disk_index) {
                 total += e.bytes;
             }
+            // [local patch prompt-cache-value 2026-11-30] the disk tier is full: evict the lowest-value entry
+            // (GreedyDual-Size, same value as the RAM tier) instead of the least recently used one
             while (total > disk_limit && disk_index.size() > 1) {
-                auto oldest = std::min_element(disk_index.begin(), disk_index.end(),
-                        [](const disk_entry & a, const disk_entry & b) { return a.last_us < b.last_us; });
-                total -= oldest->bytes;
-                std::filesystem::remove(oldest->path, ec);
-                disk_index.erase(oldest);
+                auto victim = std::min_element(disk_index.begin(), disk_index.end(),
+                        [](const disk_entry & a, const disk_entry & b) { return a.h < b.h; });
+                disk_clock = std::max(disk_clock, victim->h);
+                SRV_WRN(" - prompt cache disk: full, deleting %zu tokens (%.0f MiB, value = %.2f)\n",
+                        victim->tokens.size(), victim->bytes / (1024.0 * 1024.0), victim->h);
+                total -= victim->bytes;
+                std::filesystem::remove(victim->path, ec);
+                disk_index.erase(victim);
             }
             SRV_INF(" - prompt cache disk: wrote %s (%.0f MiB, %d tokens) in %.2f s, %zu entries / %.0f MiB on disk\n",
                     job.first.c_str(), bytes / (1024.0 * 1024.0), job.second.prompt.n_tokens(), (ggml_time_us() - t0) / 1e6,
@@ -2204,7 +2289,8 @@ void server_prompt_cache::disk_worker() {
         } else {
             SRV_WRN(" - prompt cache disk: could not write %s\n", job.first.c_str());
         }
-        disk_busy = false;
+        disk_busy       = false;
+        disk_busy_bytes = 0;
         disk_busy_tokens.clear();
         disk_cv.notify_all();   // load() may be waiting for this write
     }

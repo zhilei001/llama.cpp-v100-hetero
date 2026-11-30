@@ -641,6 +641,10 @@ struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
 
+    // [local patch prompt-cache-value 2026-11-30] GreedyDual-Size priority: clock at insertion + recompute cost / size.
+    // The entry with the lowest value is evicted first (long, expensive conversations are kept longer than short ones).
+    double h = 0.0;
+
     size_t size() const {
         size_t res = data.size();
 
@@ -667,10 +671,12 @@ struct server_prompt_cache {
         server_tokens tokens;
         size_t        bytes   = 0;
         int64_t       last_us = 0;
+        double        h       = 0.0;   // [local patch prompt-cache-value] GreedyDual-Size priority on the disk tier
     };
     std::string disk_dir;
     std::string disk_tag;
     size_t      disk_limit = 0;
+    size_t      disk_slack = 0;                     // max bytes held in RAM waiting for the writer (queued + being written)
     std::list<disk_entry> disk_index;
     std::list<std::pair<std::string, server_prompt_cache_state>> disk_pending;
     std::mutex              disk_mtx;
@@ -678,11 +684,19 @@ struct server_prompt_cache {
     std::thread             disk_thread;
     bool                    disk_stop = false;
     bool                    disk_busy = false;      // the writer holds one entry outside disk_pending
+    size_t                  disk_busy_bytes = 0;
     server_tokens           disk_busy_tokens;
+    double                  disk_clock = 0.0;       // GreedyDual-Size clock of the disk tier
 
     void disk_init();
     void disk_worker();
-    void spill_front();
+    size_t disk_held_bytes_locked() const;          // queued + being written, caller holds disk_mtx
+
+    // [local patch prompt-cache-value] eviction: pick the lowest-value entry and move it to the disk tier
+    // (never dropped while a disk tier is configured; waits for the writer instead)
+    double gds_clock = 0.0;
+    std::list<server_prompt_cache_state>::iterator pick_victim();
+    void spill(std::list<server_prompt_cache_state>::iterator it, const char * why);
 
     std::list<server_prompt_cache_state> states;
 
