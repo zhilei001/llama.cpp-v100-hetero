@@ -3901,7 +3901,20 @@ static bool ggml_backend_meta_assist_build(
         off += n_gens * sizeof(uint32_t);
 
         ggml_backend_buffer_t buf = ggml_backend_alloc_buffer(simple_backends[j], off);
-        GGML_ASSERT(buf != nullptr);
+        if (buf == nullptr) {
+            // [local patch assistfb 2026-11-30] not enough device memory for the assist workspace (a long-context
+            // prompt chunk wants ~826 MiB on the 16 GB card): run this graph without assist (the owner computes the
+            // attention alone, only slower) instead of aborting the server.
+            static int n_warn = 0;
+            if (n_warn++ < 5) {
+                GGML_LOG_WARN("%s: no memory for the attention assist buffer (%.1f MiB on backend %zu), running without assist\n",
+                              __func__, off / (1024.0 * 1024.0), j);
+            }
+            plan.buf_assist.clear();
+            layers.clear();
+            at_node.assign(cgraph->n_nodes, -1);
+            return false;
+        }
         b.buf  = buf;
         b.base = (char *) ggml_backend_buffer_get_base(buf);
         GGML_ASSERT((uintptr_t) b.base % 128 == 0);
