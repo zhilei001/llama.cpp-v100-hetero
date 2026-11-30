@@ -1704,6 +1704,7 @@ json server_task_result_apply_lora::to_json() {
 // [local patch prompt-cache-disk 2026-10-27] SSD tier for the prompt cache: file format helpers.
 // ---------------------------------------------------------------------------------------------
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 static const uint32_t PCD_MAGIC = 0x31444350; // "PCD1"
@@ -2199,7 +2200,7 @@ server_prompt_cache::~server_prompt_cache() {
                 disk_deadline_us = ggml_time_us() + (int64_t) flush_s * 1000000;
                 for (auto it : order) {
                     bytes += it->size();
-                    const std::string path = disk_dir + std::to_string(ggml_time_us()) + "-" + std::to_string(it->prompt.n_tokens()) + ".pcd";
+                    const std::string path = pcd_new_path(disk_dir, it->prompt.n_tokens());
                     disk_pending.emplace_back(path, std::move(*it));
                 }
             }
@@ -2214,6 +2215,14 @@ server_prompt_cache::~server_prompt_cache() {
         disk_cv.notify_all();
         disk_thread.join();
     }
+}
+
+// [local patch cache-flush 2026-11-30] unique file name: <time us>-<seq>-<tokens>.pcd. The shutdown flush queues all
+// entries within the same microsecond, and two conversations of the same length then got the same name (one overwrote
+// the other, found by the CPU flush test). disk_init() reads any *.pcd name, so old files stay valid.
+static std::string pcd_new_path(const std::string & dir, int n_tokens) {
+    static std::atomic<uint64_t> seq{0};
+    return dir + std::to_string(ggml_time_us()) + "-" + std::to_string(seq.fetch_add(1)) + "-" + std::to_string(n_tokens) + ".pcd";
 }
 
 size_t server_prompt_cache::disk_held_bytes_locked() const {
@@ -2250,7 +2259,7 @@ void server_prompt_cache::spill(std::list<server_prompt_cache_state>::iterator i
         SRV_WRN(" - prompt cache disk: writer behind, waited %.2f s instead of dropping %d tokens (%s)\n",
                 (ggml_time_us() - tw) / 1e6, it->prompt.n_tokens(), why);
     }
-    const std::string path = disk_dir + std::to_string(ggml_time_us()) + "-" + std::to_string(it->prompt.n_tokens()) + ".pcd";
+    const std::string path = pcd_new_path(disk_dir, it->prompt.n_tokens());
     disk_pending.emplace_back(path, std::move(*it));
     states.erase(it);
     disk_cv.notify_all();
