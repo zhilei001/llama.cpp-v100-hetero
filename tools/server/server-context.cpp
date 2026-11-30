@@ -4156,7 +4156,31 @@ private:
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    // [local patch prefill-chunk 2026-11-30] Sarathi-style piggybacking: while another slot is
+                    // generating (its tokens are already in the batch), add at most LLAMA_PREFILL_CHUNK_WHILE_GEN prompt
+                    // tokens per step, so the generating slot gets a round every short step instead of waiting for a
+                    // whole n_batch prompt chunk (~0.5 s on 201 -> ~10 tok/s). 0 / unset = original behaviour.
+                    int32_t n_batch_cap = n_batch;
+                    {
+                        static const int32_t chunk_while_gen = [] {
+                            const char * v = getenv("LLAMA_PREFILL_CHUNK_WHILE_GEN");
+                            return v ? std::max(0, atoi(v)) : 0;
+                        }();
+                        bool gen_in_batch = false;
+                        if (chunk_while_gen > 0) {
+                            for (const auto & t : batch.tokens) {
+                                if (!t.is_prompt) {
+                                    gen_in_batch = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (gen_in_batch) {
+                            n_batch_cap = std::min<int32_t>(n_batch, (int32_t) batch.size() + chunk_while_gen);
+                        }
+                    }
+
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_cap) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
