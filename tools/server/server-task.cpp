@@ -2188,6 +2188,15 @@ static std::string pcd_new_path(const std::string & dir, int n_tokens) {
     return dir + std::to_string(ggml_time_us()) + "-" + std::to_string(seq.fetch_add(1)) + "-" + std::to_string(n_tokens) + ".pcd";
 }
 
+// [local patch pcmin 2026-12-01] entries shorter than this are not written to the disk tier (see spill())
+static int pc_disk_min_tokens() {
+    static const int v = [] {
+        const char * e = getenv("LLAMA_PROMPT_CACHE_DISK_MIN_TOKENS");
+        return e ? std::max(0, atoi(e)) : 4096;
+    }();
+    return v;
+}
+
 server_prompt_cache::~server_prompt_cache() {
     if (disk_thread.joinable()) {
         // [local patch cache-flush 2026-11-30] a restart used to throw away every conversation held in RAM (up to
@@ -2202,12 +2211,16 @@ server_prompt_cache::~server_prompt_cache() {
             for (auto it = states.begin(); it != states.end(); ++it) {
                 order.push_back(it);
             }
-            std::sort(order.begin(), order.end(), [](const auto & a, const auto & b) { return a->h > b->h; });
+            // longest conversations first: they cost the most to re-read if the deadline cuts the flush short
+            std::sort(order.begin(), order.end(), [](const auto & a, const auto & b) { return a->prompt.n_tokens() > b->prompt.n_tokens(); });
             size_t bytes = 0;
             {
                 std::lock_guard<std::mutex> lk(disk_mtx);
                 disk_deadline_us = ggml_time_us() + (int64_t) flush_s * 1000000;
                 for (auto it : order) {
+                    if (it->prompt.n_tokens() < pc_disk_min_tokens()) {
+                        continue;
+                    }
                     bytes += it->size();
                     const std::string path = pcd_new_path(disk_dir, it->prompt.n_tokens());
                     disk_pending.emplace_back(path, std::move(*it));
@@ -2251,10 +2264,7 @@ void server_prompt_cache::spill(std::list<server_prompt_cache_state>::iterator i
     // [local patch pcmin 2026-12-01] the recurrent state makes every entry cost ~460 MiB on disk however short the
     // prompt is, and a short prompt is re-read in a few seconds: keep the disk tier for long conversations
     // (11-30 23:20 a 27K-token session was evicted from the full disk tier for a row of ~700-token entries).
-    static const int min_tokens = [] {
-        const char * v = getenv("LLAMA_PROMPT_CACHE_DISK_MIN_TOKENS");
-        return v ? std::max(0, atoi(v)) : 4096;
-    }();
+    const int min_tokens = pc_disk_min_tokens();
     if (it->prompt.n_tokens() < min_tokens) {
         SRV_INF(" - prompt cache: not spilling %d tokens to disk (below %d, %s)\n", it->prompt.n_tokens(), min_tokens, why);
         states.erase(it);
