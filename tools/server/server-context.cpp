@@ -973,6 +973,16 @@ public:
 
     ~server_context_impl() {
         if (!sleeping) {
+            // [local patch cache-flush 2026-11-30] the slots hold the conversations used most recently, the ones most
+            // likely to come back right after a restart: save them into the prompt cache while the contexts are still
+            // alive, so that ~server_prompt_cache() flushes them to the disk tier together with the RAM entries
+            if (prompt_cache && !prompt_cache->disk_dir.empty()) {
+                for (auto & slot : slots) {
+                    if (slot.prompt.n_tokens() > 0 && slot.prompt_save(*prompt_cache)) {
+                        SRV_INF(" - prompt cache: shutdown, saved slot %d (%d tokens)\n", slot.id, slot.prompt.n_tokens());
+                    }
+                }
+            }
             // destroy() is already called when entering sleeping state
             // we don't call it again here to avoid double free
             destroy();
