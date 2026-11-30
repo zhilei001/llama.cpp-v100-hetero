@@ -308,3 +308,19 @@ bool common_reasoning_budget_force(struct llama_sampler * smpl) {
 
     return true;
 }
+
+// [local patch rbudget-sparse 2026-11-30] the token the sampler forces next, or LLAMA_TOKEN_NULL when it does not
+// change the logits (every state but FORCING is a passthrough, see common_reasoning_budget_apply)
+llama_token common_reasoning_budget_forced_token(const struct llama_sampler * smpl) {
+    if (!smpl) {
+        return LLAMA_TOKEN_NULL;
+    }
+
+    const auto * ctx = (const common_reasoning_budget_ctx *) smpl->ctx;
+
+    if (ctx->state != REASONING_BUDGET_FORCING || ctx->force_pos >= ctx->forced_tokens.size()) {
+        return LLAMA_TOKEN_NULL;
+    }
+
+    return ctx->forced_tokens[ctx->force_pos];
+}

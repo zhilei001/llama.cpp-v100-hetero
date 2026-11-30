@@ -934,7 +934,12 @@ bool common_sampler_can_sparse_reject(const struct common_sampler * gsmpl) {
         return false;
     }
 
-    if (gsmpl->grmr || gsmpl->rbudget) {
+    // [local patch rbudget-sparse 2026-11-30] a reasoning budget no longer disables the sparse rejection path: the
+    // budget sampler is a passthrough except in its FORCING state, where the target distribution of a row is a point
+    // mass on the forced token, which common_sampler_reject_and_accept_n builds without the full row. Before this,
+    // --reasoning-budget silently turned off the lossless rejection verification and copied every verified row
+    // (248320 logits) to the host for full-row sampling. A grammar still needs the full rows.
+    if (gsmpl->grmr) {
         return false;
     }
 
@@ -1372,16 +1377,31 @@ std::vector<llama_token> common_sampler_reject_and_accept_n(
         chain_draft = llama_sampler_clone(gsmpl->chain);
     }
 
+    // [local patch rbudget-sparse 2026-11-30] the reasoning budget state also depends on the tokens before a row:
+    // advance a clone with draft[0..i-1]; where it forces a token, the target row is a point mass on that token
+    // (exactly what full-row sampling gives after the budget sampler set every other logit to -inf). The rejection
+    // step then accepts the draft token iff it is the forced one, otherwise it emits the forced token.
+    struct llama_sampler * rb_draft = gsmpl->rbudget ? llama_sampler_clone(gsmpl->rbudget) : nullptr;
+
     std::vector<common_sampler_sparse_probs> p_rows;
     p_rows.reserve(idxs.size());
     for (size_t i = 0; i < idxs.size(); ++i) {
         if (i > 0 && chain_draft) {
             llama_sampler_accept(chain_draft, draft[i - 1]);
         }
+        if (i > 0 && rb_draft) {
+            llama_sampler_accept(rb_draft, draft[i - 1]);
+        }
+        const llama_token forced = rb_draft ? common_reasoning_budget_forced_token(rb_draft) : LLAMA_TOKEN_NULL;
+        if (forced != LLAMA_TOKEN_NULL) {
+            p_rows.push_back(common_sampler_sparse_probs{ { forced }, { 1.0f } });
+            continue;
+        }
         p_rows.push_back(common_sampler_sparse_p(chain_draft ? chain_draft : gsmpl->chain, ctx, idxs[i], k));
     }
 
     llama_sampler_free(chain_draft);
+    llama_sampler_free(rb_draft);
 
     const int32_t n = llama_sampler_chain_n(gsmpl->chain);
     struct llama_sampler * dist = llama_sampler_chain_get(gsmpl->chain, n - 1);
