@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "server-task.h"
 
 #include "build-info.h"
@@ -2244,6 +2245,18 @@ void server_prompt_cache::spill(std::list<server_prompt_cache_state>::iterator i
     gds_clock = std::max(gds_clock, it->h);
     if (disk_dir.empty()) {
         SRV_WRN(" - prompt cache: no disk tier, discarding %d tokens (%s)\n", it->prompt.n_tokens(), why);
+        states.erase(it);
+        return;
+    }
+    // [local patch pcmin 2026-12-01] the recurrent state makes every entry cost ~460 MiB on disk however short the
+    // prompt is, and a short prompt is re-read in a few seconds: keep the disk tier for long conversations
+    // (11-30 23:20 a 27K-token session was evicted from the full disk tier for a row of ~700-token entries).
+    static const int min_tokens = [] {
+        const char * v = getenv("LLAMA_PROMPT_CACHE_DISK_MIN_TOKENS");
+        return v ? std::max(0, atoi(v)) : 4096;
+    }();
+    if (it->prompt.n_tokens() < min_tokens) {
+        SRV_INF(" - prompt cache: not spilling %d tokens to disk (below %d, %s)\n", it->prompt.n_tokens(), min_tokens, why);
         states.erase(it);
         return;
     }

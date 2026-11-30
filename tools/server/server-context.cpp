@@ -322,6 +322,12 @@ struct server_slot {
             return false;
         }
 
+        // [local patch pcmin 2026-12-01] a request sent with "cache_prompt": false (test traffic) is not kept
+        const auto * t_last = task ? &*task : (task_prev ? &*task_prev : nullptr);
+        if (t_last != nullptr && !t_last->params.cache_prompt) {
+            return false;
+        }
+
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
 
