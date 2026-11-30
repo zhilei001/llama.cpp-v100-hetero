@@ -685,6 +685,7 @@ struct server_prompt_cache {
     bool                    disk_stop = false;
     bool                    disk_busy = false;      // the writer holds one entry outside disk_pending
     size_t                  disk_busy_bytes = 0;
+    int64_t                 disk_deadline_us = 0;   // [local patch cache-flush] shutdown: stop writing after this
     server_tokens           disk_busy_tokens;
     double                  disk_clock = 0.0;       // GreedyDual-Size clock of the disk tier
 

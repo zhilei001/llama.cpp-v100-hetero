@@ -2180,6 +2180,33 @@ void server_prompt_cache::disk_init() {
 
 server_prompt_cache::~server_prompt_cache() {
     if (disk_thread.joinable()) {
+        // [local patch cache-flush 2026-11-30] a restart used to throw away every conversation held in RAM (up to
+        // 64 GiB, e.g. 11-30 13:43). On shutdown hand the RAM entries to the disk writer, most valuable first, and let
+        // it write until LLAMA_PROMPT_CACHE_DISK_FLUSH_S seconds have passed (default 20, below systemd's 30 s stop
+        // timeout; 0 = off). Entries not written by then are dropped; a write cut off by a kill leaves a .tmp file
+        // that disk_init() removes on the next start.
+        const char * fs = getenv("LLAMA_PROMPT_CACHE_DISK_FLUSH_S");
+        const int flush_s = fs ? std::max(0, atoi(fs)) : 20;
+        if (flush_s > 0 && !states.empty()) {
+            std::vector<std::list<server_prompt_cache_state>::iterator> order;
+            for (auto it = states.begin(); it != states.end(); ++it) {
+                order.push_back(it);
+            }
+            std::sort(order.begin(), order.end(), [](const auto & a, const auto & b) { return a->h > b->h; });
+            size_t bytes = 0;
+            {
+                std::lock_guard<std::mutex> lk(disk_mtx);
+                disk_deadline_us = ggml_time_us() + (int64_t) flush_s * 1000000;
+                for (auto it : order) {
+                    bytes += it->size();
+                    const std::string path = disk_dir + std::to_string(ggml_time_us()) + "-" + std::to_string(it->prompt.n_tokens()) + ".pcd";
+                    disk_pending.emplace_back(path, std::move(*it));
+                }
+            }
+            states.clear();
+            SRV_INF(" - prompt cache disk: shutdown, flushing %zu entries (%.0f MiB) for at most %d s\n",
+                    order.size(), bytes / (1024.0 * 1024.0), flush_s);
+        }
         {
             std::lock_guard<std::mutex> lk(disk_mtx);
             disk_stop = true;
@@ -2235,6 +2262,11 @@ void server_prompt_cache::disk_worker() {
         disk_cv.wait(lk, [this]() { return disk_stop || !disk_pending.empty(); });
         if (disk_pending.empty()) {
             break;   // disk_stop and nothing left to write
+        }
+        if (disk_deadline_us > 0 && ggml_time_us() > disk_deadline_us) {
+            SRV_WRN(" - prompt cache disk: shutdown flush deadline reached, %zu entries not written\n", disk_pending.size());
+            disk_pending.clear();
+            break;
         }
         auto job = std::move(disk_pending.front());
         disk_pending.pop_front();
