@@ -1003,6 +1003,13 @@ public:
         metrics.reset_bucket();
     }
 
+    // [local patch prefetch 2026-12-01] for the HTTP threads (prompt_cache itself is private)
+    void prefetch_prompt(const server_tokens & tokens) {
+        if (prompt_cache) {
+            prompt_cache->prefetch(tokens);
+        }
+    }
+
 private:
     // note: accessing these fields outside of this class is not thread-safe
     // use server_context methods instead
@@ -5209,11 +5216,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
         // [local patch prefetch 2026-12-01] a disk-tier entry that will serve this prompt is read into the page cache
         // here (this request waits) instead of inside the main loop (every slot would wait)
-        if (ctx_server.prompt_cache) {
-            for (const auto & t : tasks) {
-                if (t.params.cache_prompt) {
-                    ctx_server.prompt_cache->prefetch(t.tokens);
-                }
+        for (const auto & t : tasks) {
+            if (t.params.cache_prompt) {
+                ctx_server.prefetch_prompt(t.tokens);
             }
         }
 
