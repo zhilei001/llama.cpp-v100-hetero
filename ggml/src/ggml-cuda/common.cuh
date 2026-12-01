@@ -190,7 +190,9 @@ static int ggml_cuda_highest_compiled_arch(const int arch) {
 
 // tile counters per stream of the split-K kernels (q8-skinny.cu, mmvf.cu): a weight takes a
 // split path only up to this many tiles or rows
-#define GGML_CUDA_MAX_SPLIT_TILES 64
+// [local patch splittiles 2026-12-01] 64 -> 512: GGML_Q8_SKINNY_SPLIT_MAX_TILES may send the 272-tile FFN gate/up pair
+// (8704 rows per card) to the split kernel (2 CTAs per tile: 544 CTAs instead of 272 for 80 SMs)
+#define GGML_CUDA_MAX_SPLIT_TILES 512
 
 [[noreturn]]
 void ggml_cuda_error(const char * stmt, const char * func, const char * file, int line, const char * msg);

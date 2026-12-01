@@ -1581,7 +1581,16 @@ __global__ void __launch_bounds__((Gated ? 64 : 32) * (SplitK / Parts)) q8_skinn
 }
 
 // Weights with at most this many 32-column tiles take the split kernel.
-static constexpr int q8_skinny_split_max_tiles = 32;
+// [local patch splittiles 2026-12-01] GGML_Q8_SKINNY_SPLIT_MAX_TILES overrides the 32 (measurement switch)
+static int q8_skinny_split_max_tiles_get() {
+    static const int v = [] {
+        const char * e = getenv("GGML_Q8_SKINNY_SPLIT_MAX_TILES");
+        const int x = e != nullptr ? atoi(e) : 32;
+        return x < 1 ? 32 : (x > GGML_CUDA_MAX_SPLIT_TILES ? GGML_CUDA_MAX_SPLIT_TILES : x);
+    }();
+    return v;
+}
+#define q8_skinny_split_max_tiles (q8_skinny_split_max_tiles_get())
 
 // Parts per tile: about 80 CTAs (one per V100 SM), a power of two that divides split-K, at most 8.
 static int q8_skinny_split_parts(const int tiles, const int split_k) {
