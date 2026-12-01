@@ -3736,7 +3736,29 @@ private:
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
-            iterate(slots, [&](server_slot & slot) {
+            // [local patch srpt 2026-12-01] LLAMA_PREFILL_SRPT=1: prompts are added shortest-remaining first
+            std::vector<server_slot *> prompt_order;
+            prompt_order.reserve(slots.size());
+            for (auto & s : slots) {
+                prompt_order.push_back(&s);
+            }
+            static const bool srpt = [] {
+                const char * e = getenv("LLAMA_PREFILL_SRPT");
+                return e != nullptr && atoi(e) != 0;
+            }();
+            if (srpt) {
+                const auto remaining = [](const server_slot * sl) -> int64_t {
+                    if (!sl->is_processing() || !sl->task ||
+                            !(sl->state == SLOT_STATE_PROCESSING_PROMPT || sl->state == SLOT_STATE_STARTED)) {
+                        return INT64_MAX;
+                    }
+                    return (int64_t) sl->task->n_tokens() - (int64_t) sl->prompt.n_tokens();
+                };
+                std::stable_sort(prompt_order.begin(), prompt_order.end(),
+                    [&](const server_slot * x, const server_slot * y) { return remaining(x) < remaining(y); });
+            }
+
+            iterate(prompt_order, [&](server_slot & slot) {
                 if (!add_ok || batch.size() >= n_batch) {
                     return; // batch is full, skip remaining slots
                 }
