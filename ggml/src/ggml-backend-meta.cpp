@@ -3905,7 +3905,17 @@ static bool ggml_backend_meta_assist_build(
         b.gens_off = off;
         off += n_gens * sizeof(uint32_t);
 
+        // [local patch oomsafe 2026-12-01] optional allocation: it must fail before the emergency reserve is used
+        typedef void (*set_alloc_optional_t)(bool);
+        static const set_alloc_optional_t set_alloc_optional = (set_alloc_optional_t) ggml_backend_reg_get_proc_address(
+            ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[j])), "ggml_backend_cuda_set_alloc_optional");
+        if (set_alloc_optional != nullptr) {
+            set_alloc_optional(true);
+        }
         ggml_backend_buffer_t buf = ggml_backend_alloc_buffer(simple_backends[j], off);
+        if (set_alloc_optional != nullptr) {
+            set_alloc_optional(false);
+        }
         if (buf == nullptr) {
             // [local patch assistfb 2026-11-30] not enough device memory for the assist workspace (a long-context
             // prompt chunk wants ~826 MiB on the 16 GB card): run this graph without assist (the owner computes the

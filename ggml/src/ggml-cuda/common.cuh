@@ -240,6 +240,11 @@ static const char * cu_get_error_str(CUresult err) {
     return err_str;
 }
 #define CU_CHECK(err) CUDA_CHECK_GEN(err, CUDA_SUCCESS, cu_get_error_str)
+
+// [local patch oomsafe 2026-12-01] emergency device memory reserve (ggml-cuda.cu): a mandatory allocation that
+// failed calls release (true = the reserve was freed, retry once); hold takes it (again) when memory allows.
+bool ggml_cuda_oom_reserve_release(int device);
+void ggml_cuda_oom_reserve_hold(int device);
 #endif
 
 #if !defined(GGML_USE_HIP)
@@ -1601,7 +1606,12 @@ struct ggml_backend_cuda_context {
     cublasHandle_t cublas_handle() {
         if (cublas_handles[device][curr_stream_no] == nullptr) {
             ggml_cuda_set_device(device);
-            CUBLAS_CHECK(cublasCreate(&cublas_handles[device][curr_stream_no]));
+            // [local patch oomsafe 2026-12-01] out of memory: release the emergency reserve and retry once
+            cublasStatus_t st_create = cublasCreate(&cublas_handles[device][curr_stream_no]);
+            if (st_create == CUBLAS_STATUS_ALLOC_FAILED && ggml_cuda_oom_reserve_release(device)) {
+                st_create = cublasCreate(&cublas_handles[device][curr_stream_no]);
+            }
+            CUBLAS_CHECK(st_create);
             CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device][curr_stream_no], CUBLAS_TF32_TENSOR_OP_MATH));
             CUBLAS_CHECK(cublasSetStream(cublas_handles[device][curr_stream_no], stream()));
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (CUBLAS_VER_MAJOR > 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 2))
@@ -1609,7 +1619,14 @@ struct ggml_backend_cuda_context {
                 const int cc = ggml_cuda_info().devices[device].cc;
                 cublas_workspace_sizes[device] = (cc >= GGML_CUDA_CC_HOPPER) ? 32 * 1024 * 1024 : 4 * 1024 * 1024;
             }
-            CUDA_CHECK(cudaMalloc(&cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
+            cudaError_t err_ws = cudaMalloc(&cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]);
+            if (err_ws == cudaErrorMemoryAllocation) {
+                (void) cudaGetLastError();
+                if (ggml_cuda_oom_reserve_release(device)) {
+                    err_ws = cudaMalloc(&cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]);
+                }
+            }
+            CUDA_CHECK(err_ws);
             CUBLAS_CHECK(cublasSetWorkspace(cublas_handles[device][curr_stream_no], cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
 #endif
             GGML_LOG_DEBUG("%s: device %d stream %d: cuBLAS handle created\n", __func__, device, curr_stream_no);

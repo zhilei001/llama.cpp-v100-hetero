@@ -634,6 +634,139 @@ const ggml_cuda_device_info & ggml_cuda_info() {
 // to the op that asked for the memory (startup memory accounting, debug log only)
 static thread_local const ggml_tensor * ggml_cuda_cur_node = nullptr;
 
+// [local patch oomsafe 2026-12-01] emergency device memory reserve, see GGML_CUDA_OOM_RESERVE_MIB above the
+// declarations in common.cuh. Held as an unmapped physical allocation (cuMemCreate): releasing it is a cuMemRelease,
+// which neither synchronizes nor touches a stream, so it is safe in the middle of a graph capture.
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#define GGML_CUDA_OOMR_VMM 1
+#endif
+struct ggml_cuda_oomr_dev {
+    std::atomic<bool> held{false};
+    size_t  want      = 0;
+#ifdef GGML_CUDA_OOMR_VMM
+    CUmemGenericAllocationHandle handle = 0;
+#else
+    void *  ptr       = nullptr;
+#endif
+    int64_t t_try     = 0;
+    int     n_release = 0;
+};
+static std::mutex         ggml_cuda_oomr_mutex;
+static ggml_cuda_oomr_dev ggml_cuda_oomr[GGML_CUDA_MAX_DEVICES];
+static bool               ggml_cuda_oomr_parsed = false;
+static thread_local bool  ggml_cuda_alloc_optional = false;
+
+static void ggml_cuda_set_alloc_optional(bool optional) {
+    ggml_cuda_alloc_optional = optional;
+}
+
+static void ggml_cuda_oomr_parse_locked() {
+    if (ggml_cuda_oomr_parsed) {
+        return;
+    }
+    ggml_cuda_oomr_parsed = true;
+    const char * env = getenv("GGML_CUDA_OOM_RESERVE_MIB");
+    if (env == nullptr) {
+        return;
+    }
+    std::vector<long> mib;
+    const char * p = env;
+    while (*p) {
+        char * end = nullptr;
+        const long v = strtol(p, &end, 10);
+        if (end == p) {
+            break;
+        }
+        mib.push_back(v);
+        p = (*end == ',') ? end + 1 : end;
+        if (*end != ',') {
+            break;
+        }
+    }
+    const int n_dev = std::min(ggml_cuda_info().device_count, (int) GGML_CUDA_MAX_DEVICES);
+    for (int i = 0; i < n_dev && !mib.empty(); i++) {
+        const long v = mib[std::min((size_t) i, mib.size() - 1)];
+        if (v <= 0) {
+            continue;
+        }
+        size_t g = ggml_cuda_info().devices[i].vmm_granularity;
+        if (g == 0) {
+            g = 2u << 20;
+        }
+        ggml_cuda_oomr[i].want = ((((size_t) v) << 20) + g - 1) / g * g;
+    }
+}
+
+void ggml_cuda_oom_reserve_hold(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return;
+    }
+    ggml_cuda_oomr_dev & d = ggml_cuda_oomr[device];
+    if (d.held.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(ggml_cuda_oomr_mutex);
+    ggml_cuda_oomr_parse_locked();
+    if (d.want == 0 || d.held.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const int64_t now = ggml_time_us();
+    if (d.t_try != 0 && now - d.t_try < 5000000) {
+        return;
+    }
+    d.t_try = now;
+#ifdef GGML_CUDA_OOMR_VMM
+    CUmemAllocationProp prop = {};
+    prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id   = ggml_cuda_get_physical_device(device);
+    const bool ok = cuMemCreate(&d.handle, d.want, &prop, 0) == CUDA_SUCCESS;
+#else
+    ggml_cuda_set_device(device);
+    const bool ok = cudaMalloc(&d.ptr, d.want) == cudaSuccess;
+    if (!ok) {
+        (void) cudaGetLastError();
+    }
+#endif
+    if (ok) {
+        d.held.store(true, std::memory_order_release);
+        GGML_LOG_INFO("%s: device %d: holding %.0f MiB of emergency reserve%s\n", __func__, device,
+            d.want / (1024.0 * 1024.0), d.n_release > 0 ? " again" : "");
+    }
+}
+
+bool ggml_cuda_oom_reserve_release(int device) {
+    if (ggml_cuda_alloc_optional || device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    ggml_cuda_oomr_dev & d = ggml_cuda_oomr[device];
+    if (!d.held.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(ggml_cuda_oomr_mutex);
+    if (!d.held.load(std::memory_order_relaxed)) {
+        return false;
+    }
+#ifdef GGML_CUDA_OOMR_VMM
+    if (cuMemRelease(d.handle) != CUDA_SUCCESS) {
+        return false;
+    }
+#else
+    ggml_cuda_set_device(device);
+    if (cudaFree(d.ptr) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    d.ptr = nullptr;
+#endif
+    d.held.store(false, std::memory_order_release);
+    d.n_release++;
+    d.t_try = ggml_time_us();
+    GGML_LOG_WARN("%s: device %d: out of device memory, released the %.0f MiB emergency reserve (%d times so far)\n",
+        __func__, device, d.want / (1024.0 * 1024.0), d.n_release);
+    return true;
+}
+
 // buffer pool for cuda (legacy)
 struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     static const int MAX_BUFFERS = 256;
@@ -724,6 +857,13 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
                 GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: retry succeeded\n", device);
             }
         }
+        // [local patch oomsafe 2026-12-01] still out of memory: release the emergency reserve and retry once
+        if (err == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            if (ggml_cuda_oom_reserve_release(device)) {
+                err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
+            }
+        }
         CUDA_CHECK(err);
         *actual_size = look_ahead_size;
         pool_size += look_ahead_size;
@@ -805,7 +945,12 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
             prop.location.id = physical_device;
             CUmemGenericAllocationHandle handle;
-            CU_CHECK(cuMemCreate(&handle, reserve_size, &prop, 0));
+            // [local patch oomsafe 2026-12-01] out of memory: release the emergency reserve and retry once
+            CUresult cr_create = cuMemCreate(&handle, reserve_size, &prop, 0);
+            if (cr_create == CUDA_ERROR_OUT_OF_MEMORY && ggml_cuda_oom_reserve_release(device)) {
+                cr_create = cuMemCreate(&handle, reserve_size, &prop, 0);
+            }
+            CU_CHECK(cr_create);
 
             // reserve virtual address space (if not already reserved)
             if (pool_addr == 0) {
@@ -1116,6 +1261,14 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
 
     void * dev_ptr;
     cudaError_t err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
+    // [local patch oomsafe 2026-12-01] out of memory: release the emergency reserve and retry once (not for an
+    // allocation marked optional, see ggml_cuda_set_alloc_optional)
+    if (err == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        if (ggml_cuda_oom_reserve_release(buft_ctx->device)) {
+            err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
+        }
+    }
     if (err != cudaSuccess) {
         // clear the error
         (void)cudaGetLastError();
@@ -10890,6 +11043,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_set_device(cuda_ctx->device);
 
+    // [local patch oomsafe 2026-12-01] take (or take back) the emergency reserve
+    ggml_cuda_oom_reserve_hold(cuda_ctx->device);
+
     ggml_cuda_q8_skinny_prepass(*cuda_ctx, cgraph);
     ggml_cuda_q4k_skinny_prepass(*cuda_ctx, cgraph);
 
@@ -12671,6 +12827,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return (void *)ggml_backend_cuda_comm_allgather_rank_available;
     }
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, "ggml_backend_cuda_set_alloc_optional") == 0) {
+        return (void *)ggml_cuda_set_alloc_optional;
+    }
     if (strcmp(name, "ggml_backend_cuda_set_assist") == 0) {
         return (void *)ggml_backend_cuda_set_assist;
     }

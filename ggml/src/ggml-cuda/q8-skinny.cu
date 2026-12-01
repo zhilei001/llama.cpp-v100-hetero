@@ -1741,8 +1741,19 @@ void ggml_cuda_q8_skinny_repack_inplace(ggml_backend_cuda_context & ctx, ggml_te
 
     void * staging = nullptr;
     void * scales_tmp = nullptr;
-    CUDA_CHECK(cudaMalloc(&staging, tiles_per_chunk * tile_src_bytes));
-    CUDA_CHECK(cudaMalloc(&scales_tmp, scales_bytes));
+    // [local patch oomsafe 2026-12-01] no memory for the staging: skip the repack (the weight stays on the
+    // regular path and only loses the acceleration; the next graph tries again)
+    if (cudaMalloc(&staging, tiles_per_chunk * tile_src_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        GGML_LOG_WARN("%s: no device memory to repack %s, it stays on the regular path\n", __func__, t->name);
+        return;
+    }
+    if (cudaMalloc(&scales_tmp, scales_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        CUDA_CHECK(cudaFree(staging));
+        GGML_LOG_WARN("%s: no device memory to repack %s, it stays on the regular path\n", __func__, t->name);
+        return;
+    }
 
     // Chunk [t0, t1) writes codes to [t0*32K, t1*32K), which ends before the source
     // [t1*34K, ...) of the remaining tiles, and its own source was copied to staging first.
