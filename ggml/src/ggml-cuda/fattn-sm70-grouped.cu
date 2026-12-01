@@ -96,8 +96,8 @@ bool ggml_cuda_flash_attn_ext_sm70_grouped_supported(const ggml_tensor * dst, in
     return true;
 }
 
-template <int MAX_QUERY_TOKENS, int HEADS, bool NONUNIFORM, ggml_type type_K, ggml_type type_V>
-static void ggml_cuda_flash_attn_ext_sm70_grouped_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+template <int MAX_QUERY_TOKENS, int HEADS, bool NONUNIFORM, ggml_type type_K, ggml_type type_V, int M_TILES>
+static void ggml_cuda_flash_attn_ext_sm70_grouped_launch_tiles(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * V    = dst->src[2];
@@ -133,9 +133,9 @@ static void ggml_cuda_flash_attn_ext_sm70_grouped_launch(ggml_backend_cuda_conte
     const dim3 block_dim(kGroupedVerifyThreads, 1, 1);
     const size_t nbytes_shared = sizeof(GroupedVerifySmem);
 
-    CUDA_SET_SHARED_MEMORY_LIMIT((flash_attn_ext_sm70_grouped<MAX_QUERY_TOKENS, HEADS, NONUNIFORM, type_K, type_V>), nbytes_shared);
+    CUDA_SET_SHARED_MEMORY_LIMIT((flash_attn_ext_sm70_grouped<MAX_QUERY_TOKENS, HEADS, NONUNIFORM, type_K, type_V, M_TILES>), nbytes_shared);
     const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, nbytes_shared, stream);
-    ggml_cuda_kernel_launch(flash_attn_ext_sm70_grouped<MAX_QUERY_TOKENS, HEADS, NONUNIFORM, type_K, type_V>, launch_params,
+    ggml_cuda_kernel_launch(flash_attn_ext_sm70_grouped<MAX_QUERY_TOKENS, HEADS, NONUNIFORM, type_K, type_V, M_TILES>, launch_params,
         (const char *) Q->data,
         (const char *) K->data,
         (const char *) V->data,
@@ -159,6 +159,26 @@ static void ggml_cuda_flash_attn_ext_sm70_grouped_launch(ggml_backend_cuda_conte
     const ggml_cuda_kernel_launch_params launch_params_combine(blocks_num_combine, block_dim_combine, nbytes_shared_combine, stream);
     ggml_cuda_kernel_launch(flash_attn_combine_results<kGroupedVerifyHeadDim>, launch_params_combine,
         dst_partial.ptr, dst_meta.ptr, (float *) dst->data, splits);
+}
+
+// Rows of tokens >= n_q are padding. With 8 query tokens per CTA (6 heads each) a short draft leaves whole
+// 16-row tiles of padding: 1-2 tokens fill one tile, 3-5 tokens two (e.g. 4 per sequence while two slots
+// generate). Those instances skip the padding tiles; the result of every real row is bit-identical.
+template <int MAX_QUERY_TOKENS, int HEADS, bool NONUNIFORM, ggml_type type_K, ggml_type type_V>
+static void ggml_cuda_flash_attn_ext_sm70_grouped_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    constexpr int kFullTiles = kGroupedVerifyRows / 16;
+    if constexpr (MAX_QUERY_TOKENS == 8) {
+        const int rows = (int) dst->src[0]->ne[1] * GroupedVerifyTraits<MAX_QUERY_TOKENS, HEADS>::kHeadsPerCta;
+        if (rows <= 16) {
+            ggml_cuda_flash_attn_ext_sm70_grouped_launch_tiles<MAX_QUERY_TOKENS, HEADS, NONUNIFORM, type_K, type_V, 1>(ctx, dst);
+            return;
+        }
+        if (rows <= 32) {
+            ggml_cuda_flash_attn_ext_sm70_grouped_launch_tiles<MAX_QUERY_TOKENS, HEADS, NONUNIFORM, type_K, type_V, 2>(ctx, dst);
+            return;
+        }
+    }
+    ggml_cuda_flash_attn_ext_sm70_grouped_launch_tiles<MAX_QUERY_TOKENS, HEADS, NONUNIFORM, type_K, type_V, kFullTiles>(ctx, dst);
 }
 
 // The predicate rejects mixed K/V types, so only the matching combinations exist.

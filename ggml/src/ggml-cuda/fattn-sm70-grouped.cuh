@@ -393,11 +393,13 @@ __device__ __forceinline__ void flash_attn_sm70_grouped_dequant_kv(
 
 // One 16 x 16 QK tile per warp. BlockN = 64 gives 3 x 4 = 12 tiles for the first 12 warps,
 // twice the tensor core parallelism per KV token of a BlockN = 32 tile.
+// M_TILES: the M tiles that hold real rows; the warps of the padding tiles have nothing to do.
+template <int M_TILES>
 __device__ __forceinline__ void grouped_verify_qk(
         const __half * __restrict__ shared_q, const __half * __restrict__ shared_k,
         float * __restrict__ shared_scores, const float qk_scale) {
     const int warp_id = threadIdx.x / WARP_SIZE;
-    if (warp_id >= kGroupedVerifyQKWarps) {
+    if (warp_id >= M_TILES * (kGroupedVerifyBlockN / 16)) {
         return;
     }
     const int m_tile = warp_id / (kGroupedVerifyBlockN / 16);
@@ -587,7 +589,9 @@ __device__ __forceinline__ void grouped_verify_softmax_tile(
 
 #endif // VOLTA_MMA_AVAILABLE
 
-template <int MAX_QUERY_TOKENS, int HEADS, bool NONUNIFORM, ggml_type type_K, ggml_type type_V>
+// M_TILES: 16-row M tiles that hold real rows (row r is token r / kHeadsPerCta, rows of tokens >= n_q are
+// padding). The launcher passes fewer than 3 only when n_q leaves whole tiles of padding.
+template <int MAX_QUERY_TOKENS, int HEADS, bool NONUNIFORM, ggml_type type_K, ggml_type type_V, int M_TILES>
 __launch_bounds__(kGroupedVerifyThreads, 1)
 static __global__ void flash_attn_ext_sm70_grouped(
         const char * Q_ptr,
@@ -619,6 +623,7 @@ static __global__ void flash_attn_ext_sm70_grouped(
 
     using Traits = GroupedVerifyTraits<MAX_QUERY_TOKENS, HEADS>;
     constexpr int kHeadsPerCta = Traits::kHeadsPerCta;
+    static_assert(M_TILES >= 1 && M_TILES <= kGroupedVerifyOutputTilesPerWarp, "M_TILES out of range");
     constexpr int kHeadGroups  = Traits::kHeadGroups;
 
     const int kv_head    = blockIdx.x / kHeadGroups;
@@ -766,7 +771,7 @@ static __global__ void flash_attn_ext_sm70_grouped(
                 mask_is_range != 0);
         }
 
-        grouped_verify_qk(shared_q, shared_kv, shared_scores, scale);
+        grouped_verify_qk<M_TILES>(shared_q, shared_kv, shared_scores, scale);
         __syncthreads(); // scores are ready and QK is done with the panel
 
         if constexpr (type_V == GGML_TYPE_F16) {
@@ -789,7 +794,7 @@ static __global__ void flash_attn_ext_sm70_grouped(
         __syncthreads(); // probs, row_scale and the V panel are ready for P x V
 
 #pragma unroll
-        for (int fragment_idx = 0; fragment_idx < kGroupedVerifyOutputTilesPerWarp; ++fragment_idx) {
+        for (int fragment_idx = 0; fragment_idx < M_TILES; ++fragment_idx) {
             grouped_verify_scale_output_fragment(output_fragments[fragment_idx], smem.row_scale, fragment_idx * 16);
         }
 
@@ -804,7 +809,7 @@ static __global__ void flash_attn_ext_sm70_grouped(
                 shared_kv + k_offset * kGroupedVerifyKVStride + warp_id * 16,
                 kGroupedVerifyKVStride);
 #pragma unroll
-            for (int m_tile = 0; m_tile < kGroupedVerifyOutputTilesPerWarp; ++m_tile) {
+            for (int m_tile = 0; m_tile < M_TILES; ++m_tile) {
                 ggml_sm70_wmma::fragment<ggml_sm70_wmma::matrix_a, 16, 16, 16, half, ggml_sm70_wmma::row_major>
                     probability_fragment;
                 ggml_sm70_wmma::load_matrix_sync(
