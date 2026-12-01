@@ -2423,6 +2423,57 @@ void server_prompt_cache::disk_worker() {
     }
 }
 
+// [local patch prefetch 2026-12-01] see server-task.h
+void server_prompt_cache::set_resident(std::vector<server_tokens> r) {
+    std::lock_guard<std::mutex> lk(disk_mtx);
+    resident = std::move(r);
+}
+
+void server_prompt_cache::prefetch(const server_tokens & tokens) {
+    if (disk_dir.empty() || tokens.size() < 1024) {
+        return;
+    }
+    std::string path;
+    size_t      bytes = 0;
+    bool        cold  = false;
+    {
+        std::lock_guard<std::mutex> lk(disk_mtx);
+        float fk = 0.0f, fs = 0.0f;   // best resident match, same criterion as load()
+        for (const auto & t : resident) {
+            const int   lcp = t.get_common_prefix(tokens);
+            const float k   = float(lcp) / std::max<size_t>(1, t.size());
+            const float s   = float(lcp) / std::max<size_t>(1, tokens.size());
+            if (k >= 0.25f && fk < k && fs < s) {
+                fk = k; fs = s;
+            }
+        }
+        for (const auto & e : disk_index) {
+            const int   lcp = e.tokens.get_common_prefix(tokens);
+            const float k   = float(lcp) / std::max<size_t>(1, e.tokens.size());
+            const float s   = float(lcp) / std::max<size_t>(1, tokens.size());
+            if (k >= 0.25f && fk < k && fs < s) {
+                fk = k; fs = s; path = e.path; bytes = e.bytes; cold = e.cold;
+            }
+        }
+    }
+    if (path.empty() || bytes < (256ull << 20)) {
+        return;
+    }
+    const int64_t t0 = ggml_time_us();
+    FILE * f = fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        return;   // moved or dropped meanwhile: the main loop handles it as before
+    }
+    std::vector<char> buf(16u << 20);
+    size_t total = 0, n = 0;
+    while ((n = fread(buf.data(), 1, buf.size(), f)) > 0) {
+        total += n;
+    }
+    fclose(f);
+    SRV_INF(" - prompt cache %s: prefetched %s (%.0f MiB) in %.2f s before queueing the request\n", cold ? "cold" : "disk",
+            path.c_str(), total / (1024.0 * 1024.0), (ggml_time_us() - t0) / 1e6);
+}
+
 // [local patch coldtier 2026-12-01] copy SSD victims to the cold dir without holding disk_mtx (an HDD copy of a
 // 2.5 GB entry takes ~30 s; lookups keep reading the SSD file meanwhile), then re-point the index entry and delete
 // the SSD file. The cold tier then evicts its lowest-value entries down to its limit.

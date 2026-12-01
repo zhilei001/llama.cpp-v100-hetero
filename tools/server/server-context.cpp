@@ -1856,12 +1856,28 @@ private:
                 }
 
                 prompt_cache->update();
+                refresh_cache_resident();   // [local patch prefetch 2026-12-01]
 
                 SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
             }
         }
 
         return ret;
+    }
+
+    // [local patch prefetch 2026-12-01] what the RAM tier and the slots hold, for prefetch() in the HTTP threads
+    void refresh_cache_resident() {
+        if (!prompt_cache) {
+            return;
+        }
+        std::vector<server_tokens> r;
+        for (const auto & st : prompt_cache->states) {
+            r.push_back(st.prompt.tokens.clone());
+        }
+        for (const auto & slot : slots) {
+            r.push_back(slot.prompt.tokens.clone());
+        }
+        prompt_cache->set_resident(std::move(r));
     }
 
     // return true if at least one slot has been cleared
@@ -5189,6 +5205,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             }
 
             tasks.push_back(std::move(task));
+        }
+
+        // [local patch prefetch 2026-12-01] a disk-tier entry that will serve this prompt is read into the page cache
+        // here (this request waits) instead of inside the main loop (every slot would wait)
+        if (ctx_server.prompt_cache) {
+            for (const auto & t : tasks) {
+                if (t.params.cache_prompt) {
+                    ctx_server.prompt_cache->prefetch(t.tokens);
+                }
+            }
         }
 
         rd.post_tasks(std::move(tasks));

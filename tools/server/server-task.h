@@ -680,6 +680,11 @@ struct server_prompt_cache {
     size_t      cold_limit      = 0;
     size_t      cold_min_tokens = 16384;
     void        cold_move(std::vector<std::string> paths);   // disk_worker, without disk_mtx held
+    // [local patch prefetch 2026-12-01] HTTP thread: read the disk entry that will serve these tokens into the page
+    // cache before the task is queued; resident = snapshot of RAM entries + slots, set by the main loop
+    std::vector<server_tokens> resident;
+    void set_resident(std::vector<server_tokens> r);
+    void prefetch(const server_tokens & tokens);
     std::string disk_dir;
     std::string disk_tag;
     size_t      disk_limit = 0;
