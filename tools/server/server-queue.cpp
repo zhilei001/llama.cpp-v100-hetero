@@ -132,9 +132,14 @@ void server_queue::wait_until_no_sleep() {
     }
 }
 
+bool server_queue_terminated(const server_queue & q) {
+    return q.terminated.load();
+}
+
 void server_queue::terminate() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     running = false;
+    terminated = true;   // [local patch stopwait]
     condition_tasks.notify_all();
 }
 
@@ -578,7 +583,8 @@ server_task_result_ptr server_response_reader::next(const std::function<bool()> 
         server_task_result_ptr result = queue_results.recv_with_timeout(id_tasks, polling_interval_seconds);
         if (result == nullptr) {
             // timeout, check stop condition
-            if (should_stop()) {
+            // [local patch stopwait 2026-12-01] the server is shutting down: no result will come
+            if (should_stop() || server_queue_terminated(queue_tasks)) {
                 return nullptr;
             }
         } else {

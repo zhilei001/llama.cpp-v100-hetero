@@ -19,6 +19,9 @@ private:
     bool sleeping = false;
     bool req_stop_sleeping = false;
     int64_t time_last_task = 0;
+    // [local patch stopwait 2026-12-01] set by terminate(): handlers stop waiting for results that cannot come
+    std::atomic<bool> terminated{false};
+    friend bool server_queue_terminated(const server_queue & q);
     // [local patch hangfix 2026-12-01] start of the current main-loop phase in ms (0 = idle), see start_loop()
     std::shared_ptr<std::atomic<int64_t>> busy_since_ms = std::make_shared<std::atomic<int64_t>>(0);
 
@@ -202,6 +205,9 @@ public:
 // RAII wrapper to make working with server_queue and server_response easier
 // it provides a generator-like API for server responses
 // support pooling connection state and aggregating multiple results
+struct server_queue;
+bool server_queue_terminated(const server_queue & q);   // [local patch stopwait]
+
 struct server_response_reader {
     std::unordered_set<int> id_tasks;
     server_queue & queue_tasks;
