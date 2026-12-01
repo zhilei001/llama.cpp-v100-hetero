@@ -1725,10 +1725,6 @@ bool ggml_cuda_q4k_skinny_can_repack(const ggml_tensor * t) {
     GGML_UNUSED(t);
     return false;
 #else
-    // [local patch oomsafe2 2026-12-01] see ggml_cuda_dequant_max_bytes
-    if (ggml_cuda_dequant_max_bytes() > 0 && (size_t) ggml_nelements(t) * 2 > ggml_cuda_dequant_max_bytes()) {
-        return false;
-    }
     // the codec family serves Q2_K/Q3_K/Q4_K/Q5_K/Q6_K (see qskinny_codec) and all
     // five are repacked at runtime. Their compute moves from the MMVQ q8_1 path to F16, which
     // changes greedy tokens at ulp level; that is the intended cost of covering the mixed types.

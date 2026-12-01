@@ -5931,6 +5931,36 @@ static void ggml_cuda_mul_mat_q4k_skinny(ggml_backend_cuda_context & ctx, const 
         return;
     }
 
+    // [local patch oomsafe2 2026-12-01] a weight whose F16 copy is bigger than GGML_CUDA_DEQUANT_MAX_MIB (the DFlash
+    // fc, 250 MiB): run the skinny kernel on column blocks of src1 (64, else 16 columns) instead of expanding it into
+    // the pool. Each block reads the repacked weight once more (a 512-token prefill batch: 8 reads of 70 MB).
+    if (ggml_cuda_dequant_max_bytes() > 0 && (size_t) ggml_nelements(src0) * 2 > ggml_cuda_dequant_max_bytes() &&
+            src1->ne[1] > 64 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(src1) && ggml_is_contiguous(dst) && src1->ne[2] == 1 && src1->ne[3] == 1) {
+        const int64_t m = src1->ne[1];
+        for (const int64_t cs : { (int64_t) 64, (int64_t) 16 }) {
+            bool ok = true;
+            for (int64_t c0 = 0; c0 < m && ok; c0 += cs) {
+                const int64_t mc = std::min(cs, m - c0);
+                ggml_tensor src1_v = *src1;
+                src1_v.ne[1] = mc;
+                src1_v.data  = (char *) src1->data + c0 * src1->nb[1];
+                src1_v.nb[2] = src1_v.nb[1] * mc;
+                src1_v.nb[3] = src1_v.nb[2];
+                ggml_tensor dst_v = *dst;
+                dst_v.ne[1] = mc;
+                dst_v.data  = (char *) dst->data + c0 * dst->nb[1];
+                dst_v.nb[2] = dst_v.nb[1] * mc;
+                dst_v.nb[3] = dst_v.nb[2];
+                ok = ggml_cuda_q4k_skinny_mul_mat(ctx, src0, &src1_v, &dst_v);
+            }
+            if (ok) {
+                return;
+            }
+        }
+        // not supported for this shape: expand below (every column of dst is written again)
+    }
+
     // M > 64 or an unsupported input: expand the repacked weights to dense F16 and run the
     // regular path on them. Prefill keeps using cuBLAS, as before the repack.
     const int64_t k = src0->ne[0];
