@@ -1833,10 +1833,19 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
+    // [local patch ckptkeep 2026-12-01] LLAMA_PROMPT_CACHE_KEEP_CKPT=<k>: a cache entry keeps only the newest k context
+    // checkpoints (~160 MiB each). A returning conversation restores the newest one before the point where it differs
+    // (the rebuilt last turn); the older ones only serve an edit far back.
+    static const size_t keep_ckpt = [] {
+        const char * e = getenv("LLAMA_PROMPT_CACHE_KEEP_CKPT");
+        return e != nullptr && atoi(e) > 0 ? (size_t) atoi(e) : (size_t) 0;
+    }();
+    const size_t ckpt_skip = keep_ckpt > 0 && prompt.checkpoints.size() > keep_ckpt ? prompt.checkpoints.size() - keep_ckpt : 0;
+
     // calculate checkpoints size to see if it will fit with the prompt
     size_t checkpoints_size = 0;
-    for (const auto & ckpt : prompt.checkpoints) {
-        checkpoints_size += ckpt.size();
+    for (auto c = std::next(prompt.checkpoints.begin(), ckpt_skip); c != prompt.checkpoints.end(); ++c) {
+        checkpoints_size += c->size();
     }
 
     const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
@@ -1894,7 +1903,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     states.push_back({
         /*.prompt =*/ {
             /*.tokens      =*/ prompt.tokens.clone(),
-            /*.checkpoints =*/ prompt.checkpoints,
+            /*.checkpoints =*/ std::list<common_prompt_checkpoint>(std::next(prompt.checkpoints.begin(), ckpt_skip), prompt.checkpoints.end()),
         },
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),
