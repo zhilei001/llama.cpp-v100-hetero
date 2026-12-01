@@ -581,7 +581,11 @@ extern "C" {
 
     // K/V window the owner and its idle device partition the K/V view with; must match the CUDA
     // backend's SM70_D256_KV_WINDOW.
-    #define GGML_BACKEND_META_ASSIST_KV_WINDOW 131072
+    // [local patch memfit 2026-12-01] 65536 (was 131072): halves the f16 mirror of the assist workspace and of the
+    // owner's windowed path on the 16 GB card; a build may set another value with -D.
+    #ifndef GGML_BACKEND_META_ASSIST_KV_WINDOW
+    #define GGML_BACKEND_META_ASSIST_KV_WINDOW 65536
+    #endif
 
     // Split point of an assist owner, computed on the owner device from the mask bounds and
     // read by the idle device: kv_end is the last KV row the batch uses, s the row where the

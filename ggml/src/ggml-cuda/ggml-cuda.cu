@@ -2199,6 +2199,14 @@ static size_t ggml_backend_cuda_assist_workspace_size_kv(int q_pad, int heads_q,
     }
 }
 
+static size_t ggml_backend_cuda_assist_workspace_size_kvt(int q_pad, int heads_q, int heads_kv, int kv_type) {
+    if constexpr (GGML_CUDA_SM70_D256_COMPILED) {
+        return ggml_cuda_sm70_d256_assist_workspace_size_kvt(q_pad, heads_q, heads_kv, kv_type);
+    } else {
+        return 0;
+    }
+}
+
 static bool ggml_backend_cuda_assist_scratch_layout(const ggml_tensor * dst, ggml_backend_meta_assist_scratch * layout) {
     if constexpr (GGML_CUDA_SM70_D256_COMPILED) {
         return ggml_cuda_sm70_d256_assist_scratch_layout(dst, layout);
@@ -7023,7 +7031,12 @@ static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
         (void)cudaGetLastError();
         CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
         graph->instance = nullptr;
-        CUDA_CHECK(ggml_cuda_graph_instantiate(&graph->instance, graph->graph, cuda_ctx->device));
+        // [local patch memfit 2026-12-01] no memory for the new executable: leave instance NULL, the caller runs
+        // the nodes directly
+        if (ggml_cuda_graph_instantiate(&graph->instance, graph->graph, cuda_ctx->device) != cudaSuccess) {
+            (void) cudaGetLastError();
+            graph->instance = nullptr;
+        }
     } else {
         GGML_ASSERT(stat == cudaSuccess);
     }
@@ -10819,10 +10832,32 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     if (use_cuda_graph) {
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
         if (graph->instance == nullptr) { // Create executable graph from captured graph.
-            CUDA_CHECK(ggml_cuda_graph_instantiate(&graph->instance, graph->graph, cuda_ctx->device));
-        }
-        if (cuda_graph_update_required) { // Update graph executable
+            // [local patch memfit 2026-12-01] out of device memory is handled below instead of aborting
+            if (ggml_cuda_graph_instantiate(&graph->instance, graph->graph, cuda_ctx->device) != cudaSuccess) {
+                (void) cudaGetLastError();
+                graph->instance = nullptr;
+            }
+        } else if (cuda_graph_update_required) { // Update graph executable
             ggml_cuda_graph_update_executable(cuda_ctx, graph_key);
+        }
+        if (graph->instance == nullptr) {
+            // [local patch memfit 2026-12-01] the executable did not fit in device memory. The captured kernels
+            // never ran: run the nodes directly. This key keeps running without a CUDA graph until it is evicted
+            // (unused for 10 s), then a later graph tries again.
+            static int n_warn = 0;
+            if (n_warn++ < 5) {
+                size_t free_mem = 0, total_mem = 0;
+                (void) cudaMemGetInfo(&free_mem, &total_mem);
+                GGML_LOG_WARN("%s: device %d: no memory for the CUDA graph executable (%.1f MiB free), running the nodes directly\n",
+                    __func__, cuda_ctx->device, free_mem / (1024.0 * 1024.0));
+            }
+            if (graph->graph != nullptr) {
+                CUDA_CHECK(cudaGraphDestroy(graph->graph));
+                graph->graph = nullptr;
+            }
+            graph->disable_due_to_gpu_arch = true;
+            ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, false, false, nullptr);
+            return;
         }
         // Launch graph
         CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
@@ -12647,6 +12682,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_assist_workspace_size_kv") == 0) {
         return (void *)ggml_backend_cuda_assist_workspace_size_kv;
+    }
+    if (strcmp(name, "ggml_backend_cuda_assist_workspace_size_kvt") == 0) {
+        return (void *)ggml_backend_cuda_assist_workspace_size_kvt;
     }
     if (strcmp(name, "ggml_backend_cuda_assist_scratch_layout") == 0) {
         return (void *)ggml_backend_cuda_assist_scratch_layout;

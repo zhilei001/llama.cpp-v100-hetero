@@ -35,7 +35,8 @@ constexpr int SM70_D256_D       = 256;
 // launcher then converts at most this many KV rows per window and runs the
 // Partial kernel once per window. 131072 keeps the prefill speed of the unwindowed
 // mirror while still capping it, and is a multiple of kBlockN (64).
-#define SM70_D256_KV_WINDOW 131072
+// [local patch memfit 2026-12-01] follows the meta backend's window (65536 by default, was 131072)
+#define SM70_D256_KV_WINDOW GGML_BACKEND_META_ASSIST_KV_WINDOW
 static_assert(SM70_D256_KV_WINDOW % SM70_D256_BLOCK_M == 0, "window is not a multiple of the q block");
 // the meta backend partitions the K/V view of an assist with the same window
 static_assert(SM70_D256_KV_WINDOW == GGML_BACKEND_META_ASSIST_KV_WINDOW, "assist window mismatch");
@@ -964,6 +965,15 @@ size_t ggml_cuda_sm70_d256_assist_workspace_size_kv(int q_pad, int heads_q, int 
         return 0;
     }
     return sm70_d256_assist_get_workspace(q_pad, heads_q, GGML_TYPE_Q8_0, heads_kv).total;
+}
+
+// [local patch memfit 2026-12-01] the run lays the staging out with the rows of d->kv_type, so a q4_0 cache needs
+// 144 B staging rows, not the 272 B of q8_0 (any other type keeps the q8_0 size as before)
+size_t ggml_cuda_sm70_d256_assist_workspace_size_kvt(int q_pad, int heads_q, int heads_kv, int kv_type) {
+    if (heads_kv < 1 || heads_q % heads_kv != 0) {
+        return 0;
+    }
+    return sm70_d256_assist_get_workspace(q_pad, heads_q, kv_type == GGML_TYPE_Q4_0 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0, heads_kv).total;
 }
 
 // One window of the q8_0/q4_0 staging rows -> the local f16 mirror. `src` is the staging base,

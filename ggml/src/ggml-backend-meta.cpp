@@ -3598,6 +3598,9 @@ static uint32_t * ggml_backend_meta_assist_gen_idle(const ggml_backend_meta_assi
 // workspace size of the idle rank for (q_pad, heads_q, heads_kv); the staging and mirror windows grow
 // with the KV heads the idle rank pulls from its owner
 typedef size_t (*ggml_backend_assist_workspace_size_kv_t)(int q_pad, int heads_q, int heads_kv);
+// [local patch memfit 2026-12-01] the same for the KV type the layer uses (the plain one sizes for q8_0)
+typedef size_t (*ggml_backend_assist_workspace_size_kvt_t)(int q_pad, int heads_q, int heads_kv, int kv_type);
+static ggml_backend_assist_workspace_size_kvt_t ggml_backend_meta_assist_ws_kvt = nullptr;
 
 // Returns true when the marked FA node can be shared: shapes, types and per-device K/V slices must
 // match the transfer and sync assumptions of the CUDA side.
@@ -3855,7 +3858,9 @@ static bool ggml_backend_meta_assist_build(
                 continue;
             }
             work_bytes[layer.idle[ii]] = std::max(work_bytes[layer.idle[ii]],
-                workspace_size(layer.q_pad, layer.heads_q, layer.heads_kv));
+                ggml_backend_meta_assist_ws_kvt != nullptr
+                    ? ggml_backend_meta_assist_ws_kvt(layer.q_pad, layer.heads_q, layer.heads_kv, layer.kv_type)
+                    : workspace_size(layer.q_pad, layer.heads_q, layer.heads_kv));
         }
     }
     if (rows <= 0) {
@@ -4641,6 +4646,7 @@ struct ggml_backend_meta_context {
             assist_run            = (ggml_backend_assist_run_t)            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_assist_run");
             assist_workspace_size = (ggml_backend_assist_workspace_size_kv_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_assist_workspace_size_kv");
             assist_scratch_layout = (ggml_backend_assist_scratch_layout_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_assist_scratch_layout");
+            ggml_backend_meta_assist_ws_kvt = (ggml_backend_assist_workspace_size_kvt_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_assist_workspace_size_kvt");
             ggml_backend_device_ordinal_t get_device_ordinal = (ggml_backend_device_ordinal_t)
                 ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_get_device_ordinal");
 
