@@ -960,9 +960,43 @@ static void q8_skinny_launch(const uint8_t * codes, const half * scales, const h
         }                                                                                   \
     } while (0)
 
+// [local patch q8pf 2026-12-01] GGML_Q8_SKINNY_PREFETCH_ALL=1: every shape loads the next 16-byte code group one
+// iteration ahead (PrefetchCodes), with its own split-K and accumulator chains, so the arithmetic and its order are
+// unchanged (bitwise identical); only the load timing moves. Measurement switch, off by default.
+#define Q8_SKINNY_LAUNCH_PF(NAcc, M1Only, RowTiles)                                          \
+    do {                                                                                     \
+        switch (config.split_k) {                                                            \
+            case 16: q8_skinny_launch<16, NAcc, true, M1Only, RowTiles>(codes, scales,       \
+                         input, output, n, k, m, stream); break;                             \
+            case 8:  q8_skinny_launch<8, NAcc, true, M1Only, RowTiles>(codes, scales,        \
+                         input, output, n, k, m, stream); break;                             \
+            default: q8_skinny_launch<4, NAcc, true, M1Only, RowTiles>(codes, scales,        \
+                         input, output, n, k, m, stream); break;                             \
+        }                                                                                    \
+    } while (0)
+
+static bool q8_skinny_prefetch_all() {
+    static const bool v = [] {
+        const char * e = getenv("GGML_Q8_SKINNY_PREFETCH_ALL");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return v;
+}
+
 static void q8_skinny_mul_mat_launch(const uint8_t * codes, const half * scales, const half * input,
                                      float * output, int n, int k, int m, cudaStream_t stream) {
     const q8_skinny_config config = q8_skinny_config_for(n, k);
+    if (!config.prefetch && q8_skinny_prefetch_all()) {
+        if (config.n_acc == 2) {
+            if (m == 1) { Q8_SKINNY_LAUNCH_PF(2, true, 1); } else if (m <= 8) { Q8_SKINNY_LAUNCH_PF(2, false, 1); }
+            else { Q8_SKINNY_LAUNCH_PF(2, false, 2); }
+        } else {
+            if (m == 1) { Q8_SKINNY_LAUNCH_PF(1, true, 1); } else if (m <= 8) { Q8_SKINNY_LAUNCH_PF(1, false, 1); }
+            else { Q8_SKINNY_LAUNCH_PF(1, false, 2); }
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (config.prefetch) {
         // only (K=5120, N=4352) selects prefetching, always at split 16 with one chain
         GGML_ASSERT(config.split_k == 16 && config.n_acc == 1);
@@ -984,6 +1018,7 @@ static void q8_skinny_mul_mat_launch(const uint8_t * codes, const half * scales,
 }
 
 #undef Q8_SKINNY_LAUNCH
+#undef Q8_SKINNY_LAUNCH_PF
 
 // ---- 1Cat fp8_qpn8_sm70.cu:445-573 (M=32 two-phase kernel, adapted) ----
 
