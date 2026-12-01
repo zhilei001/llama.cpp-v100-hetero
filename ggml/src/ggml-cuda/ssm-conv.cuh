@@ -2,6 +2,9 @@
 
 // parameters for the fused GET_ROWS -> CONCAT -> CPY x K -> SSM_CONV -> SILU sequence of a
 // linear attention layer (see ggml_cuda_try_ssm_conv_rollback_fusion); strides are in elements
+// [local patch convseq 2026-12-01] sequences one fused launch handles (two slots decoding = 2)
+#define GGML_CUDA_SSM_CONV_FUSED_MAX_SEQS 4
+
 struct ggml_cuda_ssm_conv_rollback_params {
     const float *   state;        // state cache rows, [3*C, n_rows]
     int64_t         state_stride; // stride between rows
@@ -18,6 +21,10 @@ struct ggml_cuda_ssm_conv_rollback_params {
     int64_t         snap_off[16]; // first column of the snapshot in the convolution window
     float *         snap_dst[16]; // snapshot row in the state cache
     int             n_snap;
+    int64_t         n_seqs  = 1;  // [local patch convseq] sequences: row[s], qkv + s*qkv_nb2, dst + s*dst_nb2,
+    int64_t         qkv_nb2 = 0;  // snapshot rows snap_dst[k] + s*snap_nb_seq
+    int64_t         dst_nb2 = 0;
+    int64_t         snap_nb_seq = 0;
 };
 
 void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node = nullptr, ggml_tensor * silu_dst = nullptr);

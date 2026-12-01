@@ -174,22 +174,28 @@ static __global__ void ssm_conv_rollback_fused_f32(const ggml_cuda_ssm_conv_roll
 
     ggml_cuda_pdl_sync();
 
-    const float * state_c = p.state + (int64_t) p.row[0] * p.state_stride + c * (d_conv_fused - 1);
-
-    float x[d_conv_fused];
+    // [local patch convseq 2026-12-01] the state windows of every sequence are read before any snapshot is written:
+    // a snapshot row of one sequence may be the state row another sequence reads (same channel, same thread)
+    float xs[GGML_CUDA_SSM_CONV_FUSED_MAX_SEQS][d_conv_fused - 1];
+    for (int64_t s = 0; s < p.n_seqs; ++s) {
+        const float * state_c = p.state + (int64_t) p.row[s] * p.state_stride + c * (d_conv_fused - 1);
 #pragma unroll
-    for (size_t j = 0; j < d_conv_fused - 1; ++j) {
-        x[j] = state_c[j];
+        for (size_t j = 0; j < d_conv_fused - 1; ++j) {
+            xs[s][j] = state_c[j];
+        }
     }
 
     // the snapshots are written from the values already in registers, so a snapshot may overwrite
     // the state row that was just read
-    for (int k = 0; k < p.n_snap; ++k) {
-        float * snap_c = p.snap_dst[k] + c * (d_conv_fused - 1);
+    for (int64_t s = 0; s < p.n_seqs; ++s) {
+        const float * qkv_s = p.qkv + s * p.qkv_nb2;
+        for (int k = 0; k < p.n_snap; ++k) {
+            float * snap_c = p.snap_dst[k] + s * p.snap_nb_seq + c * (d_conv_fused - 1);
 #pragma unroll
-        for (size_t j = 0; j < d_conv_fused - 1; ++j) {
-            const int64_t t = p.snap_off[k] + j - (d_conv_fused - 1);
-            snap_c[j] = t < 0 ? x[p.snap_off[k] + j] : p.qkv[t * p.qkv_nb0 + c * p.qkv_nb1];
+            for (size_t j = 0; j < d_conv_fused - 1; ++j) {
+                const int64_t t = p.snap_off[k] + j - (d_conv_fused - 1);
+                snap_c[j] = t < 0 ? xs[s][p.snap_off[k] + j] : qkv_s[t * p.qkv_nb0 + c * p.qkv_nb1];
+            }
         }
     }
 
@@ -199,20 +205,28 @@ static __global__ void ssm_conv_rollback_fused_f32(const ggml_cuda_ssm_conv_roll
         w[j] = p.w[c * p.w_nb1 + j];
     }
 
-    x[d_conv_fused - 1] = p.qkv[c * p.qkv_nb1];
-
-    float * dst_c = p.dst + c;
-    for (int64_t i = 0; i < p.n_tok; ++i) {
-        if (i > 0) {
-            x[(i - 1) % d_conv_fused] = p.qkv[i * p.qkv_nb0 + c * p.qkv_nb1];
-        }
-
-        float sumf = 0.0f;
+    for (int64_t s = 0; s < p.n_seqs; ++s) {
+        const float * qkv_s = p.qkv + s * p.qkv_nb2;
+        float x[d_conv_fused];
 #pragma unroll
-        for (size_t j = 0; j < d_conv_fused; ++j) {
-            sumf += x[(i + j) % d_conv_fused] * w[j];
+        for (size_t j = 0; j < d_conv_fused - 1; ++j) {
+            x[j] = xs[s][j];
         }
-        dst_c[i * p.dst_nb1] = ggml_cuda_op_silu_single(sumf);
+        x[d_conv_fused - 1] = qkv_s[c * p.qkv_nb1];
+
+        float * dst_c = p.dst + s * p.dst_nb2 + c;
+        for (int64_t i = 0; i < p.n_tok; ++i) {
+            if (i > 0) {
+                x[(i - 1) % d_conv_fused] = qkv_s[i * p.qkv_nb0 + c * p.qkv_nb1];
+            }
+
+            float sumf = 0.0f;
+#pragma unroll
+            for (size_t j = 0; j < d_conv_fused; ++j) {
+                sumf += x[(i + j) % d_conv_fused] * w[j];
+            }
+            dst_c[i * p.dst_nb1] = ggml_cuda_op_silu_single(sumf);
+        }
     }
 }
 

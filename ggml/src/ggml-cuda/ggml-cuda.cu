@@ -8769,7 +8769,7 @@ static int ggml_cuda_try_ssm_conv_rollback_fusion(ggml_backend_cuda_context * cu
         state_rows == nullptr || state_rows->type != GGML_TYPE_F32 || state_rows->data == nullptr ||
         state_rows->nb[0] != sizeof(float) || state_rows->nb[1] % sizeof(float) != 0 ||
         row_idx == nullptr || row_idx->type != GGML_TYPE_I32 || row_idx->data == nullptr ||
-        ggml_nelements(row_idx) != 1) {
+        ggml_nelements(row_idx) < 1 || ggml_nelements(row_idx) > GGML_CUDA_SSM_CONV_FUSED_MAX_SEQS) {
         return 0;
     }
 
@@ -8794,10 +8794,15 @@ static int ggml_cuda_try_ssm_conv_rollback_fusion(ggml_backend_cuda_context * cu
 
     const int64_t C     = concat->ne[1];
     const int64_t n_tok = concat->ne[0] - 3;
+    // [local patch convseq 2026-12-01] one window per sequence, one gathered state row per sequence
+    const int64_t S     = concat->ne[2];
+    if (S != ggml_nelements(row_idx) || concat->ne[3] != 1) {
+        return 0;
+    }
 
     // the state part of the concat is the gathered row, reshaped to [3, C, 1]
     const ggml_tensor * state_window = concat->src[0];
-    if (state_window->ne[0] != 3 || state_window->ne[1] != C || state_window->ne[2] != 1 ||
+    if (state_window->ne[0] != 3 || state_window->ne[1] != C || state_window->ne[2] != S ||
         state_window->ne[3] != 1 || !ggml_is_contiguous(state_window) ||
         state_window->data != get_rows->data) {
         return 0;
@@ -8807,7 +8812,7 @@ static int ggml_cuda_try_ssm_conv_rollback_fusion(ggml_backend_cuda_context * cu
     // replace the long-token kernel for large batches
     const ggml_tensor * qkv = concat->src[1];
     if (qkv == nullptr || qkv->op != GGML_OP_TRANSPOSE || qkv->type != GGML_TYPE_F32 ||
-        qkv->data == nullptr || qkv->ne[0] != n_tok || qkv->ne[1] != C || qkv->ne[2] != 1 ||
+        qkv->data == nullptr || qkv->ne[0] != n_tok || qkv->ne[1] != C || qkv->ne[2] != S ||
         qkv->ne[3] != 1 || n_tok < 1 || n_tok > 32 ||
         qkv->nb[0] != C * sizeof(float) || qkv->nb[1] != sizeof(float)) {
         return 0;
@@ -8817,6 +8822,10 @@ static int ggml_cuda_try_ssm_conv_rollback_fusion(ggml_backend_cuda_context * cu
     if (state_rows->ne[0] != 3 * C || state_rows->nb[1] < 3 * sizeof(float) ||
         state_rows->nb[1] % (3 * sizeof(float)) != 0 || ggml_cuda_view_base(qkv) == state_base ||
         ((const char *) state_rows->data - (const char *) state_base->data) % state_rows->nb[1] != 0) {
+        return 0;
+    }
+    // [local patch convseq] several sequences: the snapshot of sequence s lands one state row after that of s - 1
+    if (S > 1 && (state_rows->nb[1] != 3 * C * (int64_t) sizeof(float) || qkv->nb[2] % sizeof(float) != 0)) {
         return 0;
     }
 
@@ -8830,6 +8839,9 @@ static int ggml_cuda_try_ssm_conv_rollback_fusion(ggml_backend_cuda_context * cu
     params.qkv_nb0      = qkv->nb[0] / sizeof(float);
     params.qkv_nb1      = qkv->nb[1] / sizeof(float);
     params.n_tok        = n_tok;
+    params.n_seqs       = S;
+    params.qkv_nb2      = qkv->nb[2] / sizeof(float);
+    params.snap_nb_seq  = 3 * C;
 
     // the snapshot copies between the concat and the conv
     const ggml_tensor * snap_dsts[16];
@@ -8845,9 +8857,9 @@ static int ggml_cuda_try_ssm_conv_rollback_fusion(ggml_backend_cuda_context * cu
         if (cpy->type != GGML_TYPE_F32 || (cpy->flags & GGML_TENSOR_FLAG_OUTPUT) ||
             src == nullptr || dst == nullptr || src->view_src == nullptr || dst->view_src == nullptr ||
             ggml_cuda_view_base(src) != concat || src->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
-            src->ne[0] != 3 || src->ne[1] != C || src->ne[2] != 1 || src->ne[3] != 1 ||
-            src->nb[0] != sizeof(float) || src->nb[1] != concat->nb[1] ||
-            ggml_nelements(dst) != 3 * C || !ggml_is_contiguous(dst) ||
+            src->ne[0] != 3 || src->ne[1] != C || src->ne[2] != S || src->ne[3] != 1 ||
+            src->nb[0] != sizeof(float) || src->nb[1] != concat->nb[1] || (S > 1 && src->nb[2] != concat->nb[2]) ||
+            ggml_nelements(dst) != 3 * C * S || !ggml_is_contiguous(dst) ||
             src->data == nullptr || dst->data == nullptr ||
             ggml_cuda_view_base(dst) != state_base ||
             ((const char *) dst->data - (const char *) state_base->data) % state_rows->nb[1] != 0) {
@@ -8893,7 +8905,7 @@ static int ggml_cuda_try_ssm_conv_rollback_fusion(ggml_backend_cuda_context * cu
     const ggml_tensor * silu = next_node();
     if (silu == nullptr || silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
         silu->type != GGML_TYPE_F32 || silu->src[0] != conv || silu->data == nullptr ||
-        silu->ne[0] != C || silu->ne[1] != n_tok || silu->ne[2] != 1 ||
+        silu->ne[0] != C || silu->ne[1] != n_tok || silu->ne[2] != S ||
         silu->nb[0] != sizeof(float) || silu->nb[1] % sizeof(float) != 0 || !ggml_is_contiguous(silu)) {
         return 0;
     }
@@ -8916,6 +8928,7 @@ static int ggml_cuda_try_ssm_conv_rollback_fusion(ggml_backend_cuda_context * cu
     params.w_nb1      = conv->src[1]->nb[1] / sizeof(float);
     params.dst        = (float *) silu->data;
     params.dst_nb1    = silu->nb[1] / sizeof(float);
+    params.dst_nb2    = silu->nb[2] / sizeof(float);
     params.n_channels = C;
 
     ggml_cuda_op_ssm_conv_rollback_fused(*cuda_ctx, params);
