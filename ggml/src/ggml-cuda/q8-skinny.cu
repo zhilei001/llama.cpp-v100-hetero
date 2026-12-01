@@ -1690,6 +1690,10 @@ bool ggml_cuda_q8_skinny_can_repack(const ggml_tensor * t) {
     GGML_UNUSED(t);
     return false;
 #else
+    // [local patch oomsafe2 2026-12-01] see ggml_cuda_dequant_max_bytes
+    if (ggml_cuda_dequant_max_bytes() > 0 && (size_t) ggml_nelements(t) * 2 > ggml_cuda_dequant_max_bytes()) {
+        return false;
+    }
     if (t->type != GGML_TYPE_Q8_0 || t->view_src != nullptr || t->op != GGML_OP_NONE || t->extra != nullptr) {
         return false;
     }

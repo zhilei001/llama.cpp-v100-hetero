@@ -245,6 +245,17 @@ static const char * cu_get_error_str(CUresult err) {
 // failed calls release (true = the reserve was freed, retry once); hold takes it (again) when memory allows.
 bool ggml_cuda_oom_reserve_release(int device);
 void ggml_cuda_oom_reserve_hold(int device);
+
+// [local patch oomsafe2 2026-12-01] GGML_CUDA_DEQUANT_MAX_MIB=<n> (0 = off): no run-time F16 copy of a whole weight
+// bigger than n MiB. Such a weight is not repacked for the skinny kernels (whose prefill path expands it to F16 in the
+// pool) and its prefill runs MMQ, which reads it in place.
+static inline size_t ggml_cuda_dequant_max_bytes() {
+    static const size_t v = [] {
+        const char * e = getenv("GGML_CUDA_DEQUANT_MAX_MIB");
+        return e != nullptr && atoll(e) > 0 ? ((size_t) atoll(e)) << 20 : (size_t) 0;
+    }();
+    return v;
+}
 #endif
 
 #if !defined(GGML_USE_HIP)
