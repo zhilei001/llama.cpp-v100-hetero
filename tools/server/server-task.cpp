@@ -2174,6 +2174,50 @@ void server_prompt_cache::disk_init() {
             SRV_WRN(" - prompt cache disk: ignoring %s: %s\n", p.c_str(), ex.what());
         }
     }
+    // [local patch coldtier 2026-12-01] the cold tier (HDD): index it the same way, entries marked cold
+    if (const char * cd = getenv("LLAMA_PROMPT_CACHE_COLD_DIR"); cd != nullptr && *cd != '\0') {
+        cold_dir = cd;
+        if (cold_dir.back() != '/') {
+            cold_dir += '/';
+        }
+        const char * cm = getenv("LLAMA_PROMPT_CACHE_COLD_MIB");
+        cold_limit = 1024ull * 1024ull * (size_t) std::max<long long>(1, cm ? atoll(cm) : 131072);
+        if (const char * ct = getenv("LLAMA_PROMPT_CACHE_COLD_MIN_TOKENS"); ct != nullptr) {
+            cold_min_tokens = (size_t) std::max<long long>(0, atoll(ct));
+        }
+        std::filesystem::create_directories(cold_dir, ec);
+        size_t cold_total = 0, n_cold = 0;
+        for (const auto & de : std::filesystem::directory_iterator(cold_dir, ec)) {
+            const std::string p = de.path().string();
+            if (p.size() > 4 && p.compare(p.size() - 4, 4, ".tmp") == 0) {
+                std::filesystem::remove(de.path(), ec);   // a move that was cut off
+                continue;
+            }
+            if (p.size() < 4 || p.compare(p.size() - 4, 4, ".pcd") != 0) {
+                continue;
+            }
+            FILE * f = fopen(p.c_str(), "rb");
+            if (!f) { continue; }
+            bool has_mtmd = false;
+            llama_tokens packed;
+            const bool ok = pcd_read_head(f, disk_tag, has_mtmd, packed);
+            fclose(f);
+            if (!ok) {
+                continue;   // other tag: left alone
+            }
+            try {
+                const size_t bytes = std::filesystem::file_size(de.path(), ec);
+                disk_index.push_back({ p, server_tokens::deserialize(packed, has_mtmd), bytes, 0 });
+                disk_index.back().h    = pc_value(disk_index.back().tokens.size(), bytes);
+                disk_index.back().cold = true;
+                cold_total += bytes; n_cold++;
+            } catch (const std::exception & ex) {
+                SRV_WRN(" - prompt cache cold: ignoring %s: %s\n", p.c_str(), ex.what());
+            }
+        }
+        SRV_INF(" - prompt cache cold tier: dir = %s, limit = %.0f MiB, min %zu tokens, %zu entries (%.0f MiB) indexed\n",
+                cold_dir.c_str(), cold_limit / (1024.0 * 1024.0), cold_min_tokens, n_cold, cold_total / (1024.0 * 1024.0));
+    }
     disk_thread = std::thread([this]() { disk_worker(); });
     SRV_INF(" - prompt cache disk tier: dir = %s, limit = %.0f MiB, writer queue = %.0f MiB, tag = %s, %zu entries (%.0f MiB) indexed\n",
             disk_dir.c_str(), disk_limit / (1024.0 * 1024.0), disk_slack / (1024.0 * 1024.0), disk_tag.c_str(),
@@ -2305,6 +2349,7 @@ void server_prompt_cache::disk_worker() {
         disk_busy        = true;
         disk_busy_bytes  = job.second.size();
         disk_busy_tokens = job.second.prompt.tokens.clone();
+        std::vector<std::string> to_cold;   // [local patch coldtier] SSD victims to move after the write
         lk.unlock();
 
         const int64_t t0 = ggml_time_us();
@@ -2331,19 +2376,32 @@ void server_prompt_cache::disk_worker() {
             }
             disk_index.push_back({ job.first, job.second.prompt.tokens.clone(), bytes, ggml_time_us() });
             disk_index.back().h = disk_clock + pc_value(job.second.prompt.tokens.size(), bytes);
+            // [local patch coldtier 2026-12-01] the SSD limit counts the SSD entries only (not cold, not moving)
             size_t total = 0;
             for (const auto & e : disk_index) {
-                total += e.bytes;
+                total += (e.cold || e.moving) ? 0 : e.bytes;
             }
             // [local patch prompt-cache-value 2026-11-30] the disk tier is full: evict the lowest-value entry
             // (GreedyDual-Size, same value as the RAM tier) instead of the least recently used one
-            while (total > disk_limit && disk_index.size() > 1) {
-                auto victim = std::min_element(disk_index.begin(), disk_index.end(),
-                        [](const disk_entry & a, const disk_entry & b) { return a.h < b.h; });
+            const auto on_ssd = [](const disk_entry & e) { return !e.cold && !e.moving; };
+            while (total > disk_limit && std::count_if(disk_index.begin(), disk_index.end(), on_ssd) > 1) {
+                auto victim = disk_index.end();
+                for (auto it = disk_index.begin(); it != disk_index.end(); ++it) {
+                    if (on_ssd(*it) && (victim == disk_index.end() || it->h < victim->h)) {
+                        victim = it;
+                    }
+                }
                 disk_clock = std::max(disk_clock, victim->h);
+                total -= victim->bytes;
+                if (!cold_dir.empty() && victim->tokens.size() >= cold_min_tokens) {
+                    SRV_WRN(" - prompt cache disk: full, moving %zu tokens (%.0f MiB, value = %.2f) to the cold tier\n",
+                            victim->tokens.size(), victim->bytes / (1024.0 * 1024.0), victim->h);
+                    victim->moving = true;
+                    to_cold.push_back(victim->path);
+                    continue;
+                }
                 SRV_WRN(" - prompt cache disk: full, deleting %zu tokens (%.0f MiB, value = %.2f)\n",
                         victim->tokens.size(), victim->bytes / (1024.0 * 1024.0), victim->h);
-                total -= victim->bytes;
                 std::filesystem::remove(victim->path, ec);
                 disk_index.erase(victim);
             }
@@ -2357,5 +2415,78 @@ void server_prompt_cache::disk_worker() {
         disk_busy_bytes = 0;
         disk_busy_tokens.clear();
         disk_cv.notify_all();   // load() may be waiting for this write
+        if (!to_cold.empty()) {
+            lk.unlock();
+            cold_move(std::move(to_cold));
+            lk.lock();
+        }
+    }
+}
+
+// [local patch coldtier 2026-12-01] copy SSD victims to the cold dir without holding disk_mtx (an HDD copy of a
+// 2.5 GB entry takes ~30 s; lookups keep reading the SSD file meanwhile), then re-point the index entry and delete
+// the SSD file. The cold tier then evicts its lowest-value entries down to its limit.
+void server_prompt_cache::cold_move(std::vector<std::string> paths) {
+    std::error_code ec;
+    for (const auto & src : paths) {
+        {
+            // shutting down: leave the rest on the SSD (a move takes ~30 s; the stop must not wait for it)
+            std::lock_guard<std::mutex> lk(disk_mtx);
+            if (disk_stop) {
+                for (auto & e : disk_index) {
+                    e.moving = false;
+                }
+                return;
+            }
+        }
+        const std::string name = std::filesystem::path(src).filename().string();
+        const std::string dst  = cold_dir + name;
+        const std::string tmp  = dst + ".tmp";
+        const int64_t t0 = ggml_time_us();
+        bool ok = std::filesystem::copy_file(src, tmp, std::filesystem::copy_options::overwrite_existing, ec) && !ec;
+        if (ok) {
+            std::filesystem::rename(tmp, dst, ec);
+            ok = !ec;
+        }
+        std::lock_guard<std::mutex> lk(disk_mtx);
+        auto it = std::find_if(disk_index.begin(), disk_index.end(), [&](const disk_entry & e) { return e.path == src; });
+        if (!ok || it == disk_index.end()) {
+            // copy failed, or the entry became obsolete / was dropped meanwhile
+            std::filesystem::remove(tmp, ec);
+            if (it == disk_index.end()) {
+                std::filesystem::remove(dst, ec);
+            } else {
+                SRV_WRN(" - prompt cache cold: could not move %s, deleting it\n", src.c_str());
+                disk_index.erase(it);
+            }
+            std::filesystem::remove(src, ec);
+            continue;
+        }
+        it->path   = dst;
+        it->cold   = true;
+        it->moving = false;
+        std::filesystem::remove(src, ec);
+        size_t cold_total = 0;
+        for (const auto & e : disk_index) {
+            cold_total += e.cold ? e.bytes : 0;
+        }
+        SRV_INF(" - prompt cache cold: moved %zu tokens (%.0f MiB) in %.1f s, cold tier %.0f MiB\n",
+                it->tokens.size(), it->bytes / (1024.0 * 1024.0), (ggml_time_us() - t0) / 1e6, cold_total / (1024.0 * 1024.0));
+        while (cold_total > cold_limit) {
+            auto victim = disk_index.end();
+            for (auto e = disk_index.begin(); e != disk_index.end(); ++e) {
+                if (e->cold && (victim == disk_index.end() || e->h < victim->h)) {
+                    victim = e;
+                }
+            }
+            if (victim == disk_index.end()) {
+                break;
+            }
+            SRV_WRN(" - prompt cache cold: full, deleting %zu tokens (%.0f MiB, value = %.2f)\n",
+                    victim->tokens.size(), victim->bytes / (1024.0 * 1024.0), victim->h);
+            cold_total -= victim->bytes;
+            std::filesystem::remove(victim->path, ec);
+            disk_index.erase(victim);
+        }
     }
 }

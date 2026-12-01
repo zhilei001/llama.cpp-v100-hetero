@@ -672,7 +672,14 @@ struct server_prompt_cache {
         size_t        bytes   = 0;
         int64_t       last_us = 0;
         double        h       = 0.0;   // [local patch prompt-cache-value] GreedyDual-Size priority on the disk tier
+        bool          cold    = false; // [local patch coldtier 2026-12-01] lives in cold_dir (HDD)
+        bool          moving  = false; // [local patch coldtier] being copied to cold_dir (still readable at path)
     };
+    // [local patch coldtier 2026-12-01] second disk tier, see server-task.cpp
+    std::string cold_dir;
+    size_t      cold_limit      = 0;
+    size_t      cold_min_tokens = 16384;
+    void        cold_move(std::vector<std::string> paths);   // disk_worker, without disk_mtx held
     std::string disk_dir;
     std::string disk_tag;
     size_t      disk_limit = 0;
