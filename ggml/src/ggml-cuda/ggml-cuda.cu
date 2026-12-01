@@ -11078,7 +11078,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     // [local patch oomsafe2 2026-12-01] grow the main-stream pool to the measured worst case once, while memory
     // is certain to be there (warmup), so that run-time pool growth does not compete with the optional buffers
-    if (!cuda_ctx->pool_prealloc_done && cuda_ctx->curr_stream_no == 0) {
+    // once per device: the first context that computes is the target model (its warmup); the draft and vision
+    // contexts that come later keep their own small pools
+    static std::atomic<bool> ggml_cuda_pool_prealloc_device_done[GGML_CUDA_MAX_DEVICES] = {};
+    if (!cuda_ctx->pool_prealloc_done && cuda_ctx->curr_stream_no == 0 &&
+            !ggml_cuda_pool_prealloc_device_done[cuda_ctx->device].exchange(true)) {
         cuda_ctx->pool_prealloc_done = true;
         const size_t want = ggml_cuda_pool_prealloc_bytes(cuda_ctx->device);
         if (want > 0) {
