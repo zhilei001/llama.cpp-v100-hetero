@@ -984,6 +984,11 @@ public:
             // alive, so that ~server_prompt_cache() flushes them to the disk tier together with the RAM entries
             if (prompt_cache && !prompt_cache->disk_dir.empty()) {
                 for (auto & slot : slots) {
+                    // [local patch hangfix 2026-12-01] a slot that is still processing has no consistent state to save
+                    if (slot.is_processing()) {
+                        SRV_WRN(" - prompt cache: shutdown, slot %d still processing, not saved\n", slot.id);
+                        continue;
+                    }
                     if (slot.prompt.n_tokens() > 0 && slot.prompt_save(*prompt_cache)) {
                         SRV_INF(" - prompt cache: shutdown, saved slot %d (%d tokens)\n", slot.id, slot.prompt.n_tokens());
                     }

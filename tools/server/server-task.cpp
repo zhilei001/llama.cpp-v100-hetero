@@ -2064,6 +2064,22 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             data.shrink_to_fit();
         }
 
+        // [local patch hangfix 2026-12-01] the restored memory must end where the entry's tokens end
+        {
+            const llama_pos pos_max  = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id_slot);
+            const llama_pos pos_next = it_best->prompt.tokens.pos_next();
+            if (pos_max + 1 != pos_next) {
+                SRV_WRN(" - prompt cache: restored entry is inconsistent (memory ends at %d, %zu tokens end at %d): dropping it, "
+                        "the prompt is processed from scratch\n", (int) pos_max, it_best->prompt.tokens.size(), (int) pos_next);
+                llama_memory_seq_rm(llama_get_memory(ctx_tgt), id_slot, -1, -1);
+                if (ctx_dft) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), id_slot, -1, -1);
+                }
+                states.erase(it_best);
+                return false;
+            }
+        }
+
         {
             auto & data = it_best->data.drft;
 

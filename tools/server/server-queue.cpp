@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <chrono>
 #include <thread>
+#include <atomic>
+#include <memory>
+#include <cstdlib>
 
 #define QUE_INF(fmt, ...) LOG_INF("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define QUE_WRN(fmt, ...) LOG_WRN("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -286,6 +289,25 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
     worker.yielding = false;
     worker.thread = std::thread([this]() { worker_loop(); });
 
+    // [local patch hangfix 2026-12-01] stall watchdog (LLAMA_SERVER_STALL_S, 0 = off): a main-loop phase that does not
+    // end within that time is a hang (12-01 11:23 / 11:35: minutes with /health still 200): abort -> systemd restarts.
+    if (const char * e = getenv("LLAMA_SERVER_STALL_S"); e != nullptr && atoi(e) > 0) {
+        const int64_t limit_ms = (int64_t) atoi(e) * 1000;
+        auto busy = busy_since_ms;
+        std::thread([busy, limit_ms]() {
+            while (true) {
+                std::this_thread::sleep_for(std::chrono::seconds(5));
+                const int64_t t0 = busy->load();
+                if (t0 > 0 && ggml_time_ms() - t0 > limit_ms) {
+                    QUE_ERR("main loop stalled: one phase has been running for %lld s (limit %lld s), aborting so that the service restarts\n",
+                            (long long) ((ggml_time_ms() - t0) / 1000), (long long) (limit_ms / 1000));
+                    std::abort();
+                }
+            }
+        }).detach();
+        QUE_INF("main loop stall watchdog: %lld s\n", (long long) (limit_ms / 1000));
+    }
+
     constexpr auto max_wait_time = std::chrono::seconds(1);
     auto should_sleep = [&]() -> bool {
         // caller must hold mutex_tasks
@@ -298,7 +320,9 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
 
     while (true) {
         QUE_DBG("%s", "processing new tasks\n");
+        busy_since_ms->store(ggml_time_ms());   // [local patch hangfix]
         if (process_new_tasks(false)) {
+            busy_since_ms->store(0);   // terminating: the shutdown (flush) is not a stall
             break; // terminate
         }
 
@@ -307,7 +331,9 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
 
         // this will run the main inference process for all slots
         const int64_t t_update_slots = ggml_time_ms();
+        busy_since_ms->store(t_update_slots);   // [local patch hangfix]
         callback_update_slots();
+        busy_since_ms->store(0);
         {
             // update_slots() may take a while to finish, we need to make sure it's not counted as idle
             // shift instead of reset, so that non-task_resets_idle_timer tasks do not delay the sleep

@@ -19,6 +19,8 @@ private:
     bool sleeping = false;
     bool req_stop_sleeping = false;
     int64_t time_last_task = 0;
+    // [local patch hangfix 2026-12-01] start of the current main-loop phase in ms (0 = idle), see start_loop()
+    std::shared_ptr<std::atomic<int64_t>> busy_since_ms = std::make_shared<std::atomic<int64_t>>(0);
 
     // queues
     std::deque<server_task> queue_tasks;
