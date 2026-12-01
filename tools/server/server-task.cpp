@@ -2465,7 +2465,11 @@ void server_prompt_cache::prefetch(const server_tokens & tokens) {
             }
         }
     }
-    if (path.empty() || bytes < (256ull << 20)) {
+    static const size_t prefetch_min = [] {   // LLAMA_PROMPT_CACHE_PREFETCH_MIN_MIB, default 256
+        const char * e = getenv("LLAMA_PROMPT_CACHE_PREFETCH_MIN_MIB");
+        return (size_t) (e != nullptr ? std::max(0, atoi(e)) : 256) << 20;
+    }();
+    if (path.empty() || bytes < prefetch_min) {
         return;
     }
     const int64_t t0 = ggml_time_us();
