@@ -5888,6 +5888,20 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
         return;
     }
+    // [local patch oomsafe2 2026-12-01] GGML_CUDA_DEQUANT_MAX_MIB=<n>: cuBLAS dequantizes the whole quantized weight
+    // to F16 in the pool; a weight bigger than n MiB as F16 runs on MMQ instead (reads it in place). Measured: the
+    // DFlash draft fc (Q4_K 25600x5120) wanted 250 MiB of pool on each card at the first long prompt.
+    {
+        static const size_t dequant_max = [] {
+            const char * e = getenv("GGML_CUDA_DEQUANT_MAX_MIB");
+            return e != nullptr && atoll(e) > 0 ? ((size_t) atoll(e)) << 20 : (size_t) 0;
+        }();
+        if (dequant_max > 0 && ggml_is_quantized(src0->type) && ggml_cuda_mmq_supports_type(src0->type) &&
+                (size_t) ggml_nelements(src0) * sizeof(half) > dequant_max) {
+            ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
+            return;
+        }
+    }
     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }
 
