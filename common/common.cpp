@@ -1536,6 +1536,18 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
             tmp.resize(std::min(tmp.size(), (size_t) params.n_batch));
             common_batch batch = common_batch_get_one(lctx, tmp);
             llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+
+            // [local patch oomsafe2 2026-12-01] LLAMA_WARMUP_FULL_UBATCH=1: also one full micro-batch, so that every
+            // run-time device pool (on whatever stream the prefill graph uses) grows to its prefill size now, while
+            // memory is certain to be there, instead of at the first long prompt under load
+            const char * full_env = getenv("LLAMA_WARMUP_FULL_UBATCH");
+            if (full_env != nullptr && atoi(full_env) != 0) {
+                const uint32_t n_full = std::min(llama_n_ubatch(lctx), llama_n_batch(lctx));
+                std::vector<llama_token> full(n_full, tmp.empty() ? 0 : tmp[0]);
+                common_batch batch_full = common_batch_get_one(lctx, full);
+                llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch_full.get());
+                LOG_INF("%s: warmup with a full micro-batch of %u tokens done\n", __func__, n_full);
+            }
         }
         llama_memory_clear(llama_get_memory(lctx), true);
         llama_synchronize(lctx);
