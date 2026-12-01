@@ -1725,10 +1725,8 @@ bool ggml_cuda_q8_skinny_can_repack(const ggml_tensor * t) {
     GGML_UNUSED(t);
     return false;
 #else
-    // [local patch oomsafe2 2026-12-01] see ggml_cuda_dequant_max_bytes
-    if (ggml_cuda_dequant_max_bytes() > 0 && (size_t) ggml_nelements(t) * 2 > ggml_cuda_dequant_max_bytes()) {
-        return false;
-    }
+    // [local patch q8revert 2026-12-01] no GGML_CUDA_DEQUANT_MAX_MIB limit here: it kept the output head (1.27 GB as F16)
+    // off the skinny kernel, 1.05 ms of MMVQ per round instead (12:31-17:3x, single round +2 %)
     if (t->type != GGML_TYPE_Q8_0 || t->view_src != nullptr || t->op != GGML_OP_NONE || t->extra != nullptr) {
         return false;
     }
