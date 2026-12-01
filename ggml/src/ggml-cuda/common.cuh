@@ -1636,6 +1636,7 @@ struct ggml_backend_cuda_context {
 
     // pool
     std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
+    bool pool_prealloc_done = false; // [local patch oomsafe2 2026-12-01] GGML_CUDA_POOL_PREALLOC_MIB applied
 
     static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(int device, int stream_no);
 

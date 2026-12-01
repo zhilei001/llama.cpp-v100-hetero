@@ -656,6 +656,36 @@ static ggml_cuda_oomr_dev ggml_cuda_oomr[GGML_CUDA_MAX_DEVICES];
 static bool               ggml_cuda_oomr_parsed = false;
 static thread_local bool  ggml_cuda_alloc_optional = false;
 
+// [local patch oomsafe2 2026-12-01] GGML_CUDA_MEM_LOG=1: run-time memory growth at WARN level
+static bool ggml_cuda_memlog() {
+    static const bool on = getenv("GGML_CUDA_MEM_LOG") != nullptr && atoi(getenv("GGML_CUDA_MEM_LOG")) != 0;
+    return on;
+}
+#define GGML_CUDA_MEMLOG(...) do { if (ggml_cuda_memlog()) { GGML_LOG_WARN(__VA_ARGS__); } else { GGML_LOG_DEBUG(__VA_ARGS__); } } while (0)
+
+// [local patch oomsafe2 2026-12-01] GGML_CUDA_POOL_PREALLOC_MIB=<a>[,<b>...] MiB per device (last value repeats)
+static size_t ggml_cuda_pool_prealloc_bytes(int device) {
+    const char * env = getenv("GGML_CUDA_POOL_PREALLOC_MIB");
+    if (env == nullptr) {
+        return 0;
+    }
+    long v = 0;
+    const char * p = env;
+    for (int i = 0; ; i++) {
+        char * end = nullptr;
+        const long x = strtol(p, &end, 10);
+        if (end == p) {
+            break;
+        }
+        v = x;
+        if (i == device || *end != ',') {
+            break;
+        }
+        p = end + 1;
+    }
+    return v > 0 ? ((size_t) v) << 20 : 0;
+}
+
 static void ggml_cuda_set_alloc_optional(bool optional) {
     ggml_cuda_alloc_optional = optional;
 }
@@ -1005,7 +1035,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             // the pool never shrinks: its growth is device memory the runtime adds after the
             // fit measured the device, so it is reported for the startup memory accounting
             const ggml_tensor * node = ggml_cuda_cur_node;
-            GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: grew by %.2f MiB to %.2f MiB for a request of %.2f MiB (%s %s [%lld, %lld, %lld, %lld])\n",
+            GGML_CUDA_MEMLOG(GGML_CUDA_NAME " pool[%d]: grew by %.2f MiB to %.2f MiB for a request of %.2f MiB (%s %s [%lld, %lld, %lld, %lld])\n",
                 device, reserve_size/1024.0/1024.0, pool_size/1024.0/1024.0, size/1024.0/1024.0,
                 node ? ggml_op_desc(node) : "-", node ? node->name : "-",
                 node ? (long long) node->ne[0] : 0LL, node ? (long long) node->ne[1] : 0LL,
@@ -1277,7 +1307,7 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
             free_before / 1024.0 / 1024.0, total / 1024.0 / 1024.0);
         return nullptr;
     }
-    GGML_LOG_DEBUG("%s: device %d: cudaMalloc %.2f MiB, free %.2f -> %.2f MiB of %.2f MiB\n",
+    GGML_CUDA_MEMLOG("%s: device %d: cudaMalloc %.2f MiB, free %.2f -> %.2f MiB of %.2f MiB\n",
         __func__, buft_ctx->device, size / 1024.0 / 1024.0,
         free_before / 1024.0 / 1024.0, (free_before - size) / 1024.0 / 1024.0, total / 1024.0 / 1024.0);
 
@@ -7003,7 +7033,7 @@ static cudaError_t ggml_cuda_graph_instantiate(cudaGraphExec_t * exec, cudaGraph
         size_t n_nodes = 0;
         CUDA_CHECK(cudaGraphGetNodes(graph, nullptr, &n_nodes));
         CUDA_CHECK(cudaMemGetInfo(&free_after, &total));
-        GGML_LOG_DEBUG("%s: device %d: CUDA graph of %zu nodes instantiated, %.2f MiB of device memory\n",
+        GGML_CUDA_MEMLOG("%s: device %d: CUDA graph of %zu nodes instantiated, %.2f MiB of device memory\n",
             __func__, device, n_nodes, ((double) free_before - (double) free_after)/1024.0/1024.0);
     }
     return err;
@@ -11045,6 +11075,25 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     // [local patch oomsafe 2026-12-01] take (or take back) the emergency reserve
     ggml_cuda_oom_reserve_hold(cuda_ctx->device);
+
+    // [local patch oomsafe2 2026-12-01] grow the main-stream pool to the measured worst case once, while memory
+    // is certain to be there (warmup), so that run-time pool growth does not compete with the optional buffers
+    if (!cuda_ctx->pool_prealloc_done && cuda_ctx->curr_stream_no == 0) {
+        cuda_ctx->pool_prealloc_done = true;
+        const size_t want = ggml_cuda_pool_prealloc_bytes(cuda_ctx->device);
+        if (want > 0) {
+            size_t free_mem = 0, total_mem = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
+            if (free_mem >= want + (256u << 20)) {
+                ggml_cuda_pool_alloc<char> tmp(cuda_ctx->pool(), want);
+                GGML_LOG_WARN("%s: device %d: main-stream pool preallocated %.0f MiB (%.0f MiB free before)\n",
+                    __func__, cuda_ctx->device, want / (1024.0 * 1024.0), free_mem / (1024.0 * 1024.0));
+            } else {
+                GGML_LOG_WARN("%s: device %d: pool preallocation of %.0f MiB skipped, only %.0f MiB free\n",
+                    __func__, cuda_ctx->device, want / (1024.0 * 1024.0), free_mem / (1024.0 * 1024.0));
+            }
+        }
+    }
 
     ggml_cuda_q8_skinny_prepass(*cuda_ctx, cgraph);
     ggml_cuda_q4k_skinny_prepass(*cuda_ctx, cgraph);
