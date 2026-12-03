@@ -2845,8 +2845,32 @@ private:
     //   3. else, the oldest one
     // protected: the CHECKPOINT_KEEP_NEWEST newest checkpoints, plus the oldest and the newest checkpoint of each bucket
     // the list is sorted by n_tokens in ascending order
+    // LLAMA_CKPT_ANCHOR=1: the last checkpoint of the oldest task (the end of the first prompt of the session)
+    static bool checkpoint_anchor_enabled() {
+        static const bool on = [] { const char * e = getenv("LLAMA_CKPT_ANCHOR"); return e && atoi(e) != 0; }();
+        return on;
+    }
+
+    static const common_prompt_checkpoint * checkpoint_anchor(const std::list<common_prompt_checkpoint> & checkpoints) {
+        if (!checkpoint_anchor_enabled() || checkpoints.size() < 2) {
+            return nullptr;
+        }
+        int oldest_task = checkpoints.front().id_task;
+        for (const auto & ckpt : checkpoints) {
+            oldest_task = std::min(oldest_task, ckpt.id_task);
+        }
+        const common_prompt_checkpoint * anchor = nullptr;
+        for (const auto & ckpt : checkpoints) { // ascending n_tokens: the last match is the furthest one of that task
+            if (ckpt.id_task == oldest_task) {
+                anchor = &ckpt;
+            }
+        }
+        return anchor;
+    }
+
     static std::list<common_prompt_checkpoint>::iterator checkpoint_evict_victim(std::list<common_prompt_checkpoint> & checkpoints) {
         std::set<const common_prompt_checkpoint *> keep;
+        const common_prompt_checkpoint * anchor = checkpoint_anchor(checkpoints);
 
         {
             auto it = checkpoints.rbegin();
@@ -2876,9 +2900,27 @@ private:
             }
         }
 
+        if (anchor != nullptr) {
+            keep.insert(anchor);
+        }
         for (auto it = checkpoints.begin(); it != checkpoints.end(); ++it) {
             if (keep.find(&*it) == keep.end()) {
                 return it;
+            }
+        }
+
+        if (anchor != nullptr) {
+            // same order as below, but never the anchor
+            for (auto it = checkpoints.begin(); it != checkpoints.end(); ++it) {
+                const int b = checkpoint_bucket(it->n_tokens);
+                if (&*it != anchor && bucket_first[b] != bucket_last[b]) {
+                    return it;
+                }
+            }
+            for (auto it = checkpoints.begin(); it != checkpoints.end(); ++it) {
+                if (&*it != anchor) {
+                    return it;
+                }
             }
         }
 
