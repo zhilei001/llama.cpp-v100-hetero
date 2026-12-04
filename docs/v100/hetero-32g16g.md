@@ -43,6 +43,24 @@ Qwen3.8-27B Q8_0 + DFlash2，`-c 524288 -np 2`，q4_0 KV，`-b/-ub 512`，单条
   - 8 道“第 N 条的编号/敷设方式”检索题，7 道两者回答逐字相同（包括模型本身答错的题和整段思考过程）；1 道开头分叉（原版先思考后答对，协助版直接作答答错）。原版 4/8、协助版 3/8，错题来自模型本身，与协助无关。
   - 4 个问题第一个生成 token 的前 10 个候选：最高候选与其概率相同（如 -0.00359 对 -0.00359），概率低于 0.1% 的候选 logprob 相差不超过 0.33，是注意力分段合并后浮点加法顺序不同带来的误差，不是逐位一致。
 
+## 线上实测：两路同时出字（2026-12）
+
+12-02 上线两处改动，都不改变计算结果（温度 0 逐字一致）：
+
+- **注意力跳过纯填充分块**（`01a4d8c`，`fattn-sm70-grouped`）：每组 8 个 query token，两路同时出字时每路草稿常只有约 4 个 token，一半是填充行。按实际 token 数选只算有效分块的实例；有效行的指令与顺序不变（逐位一致），完整实例编出的机器码与改前相同。
+- **回退点锚** `LLAMA_CKPT_ANCHOR=1`（`1a871bd`）：智能体每次以同一段长任务提示开头、再逐轮加长会话时，那段提示末尾的回退点原来会被淘汰，下次要整段重读。打开后保留每个会话第一段提示末尾的回退点。线上：改前 11 小时整段白读 13 次，改后 36 小时 8 次。不设或设 0 时淘汰规则与原版相同。
+
+两路同时出字的合计速度，取自生产服务日志（每路每 3 秒的出字速度；两路 1.6 秒内各有一条记为一个"同时出字"样本，两路相加，按较长的上下文分档）。改前：12-01 22:29 至 12-02 09:59；改后：12-02 11:04 起约 1.5 天。
+
+| 上下文（较长一路） | 改前合计 tok/s（样本数） | 改后合计 tok/s（样本数） | 提升 |
+|---|---:|---:|---:|
+| < 32K | 124.9（29） | 141.9（157） | +14% |
+| 32K–100K | 98.9（111） | 106.5（445） | +8% |
+| ≥ 100K | 85.3（64） | 86.8（1263） | 持平 |
+
+- 这是真实流量统计，不是对照测试：两段时间的请求不同，改前 < 32K 的样本较少，数字作参考。
+- 单路出字的速度受另一路是否在读输入、上下文长短分布影响很大，两段时间不可比，表中不列。
+
 ## 启动示例
 
 ```bash
@@ -70,3 +88,18 @@ Patches on top of [1115714829/llama.cpp-v100](https://github.com/1115714829/llam
 3. **SSD tier for the prompt cache** — states evicted from `--cache-ram` go to `LLAMA_PROMPT_CACHE_DISK_DIR` (cap `LLAMA_PROMPT_CACHE_DISK_MIB`, tag `LLAMA_PROMPT_CACHE_DISK_TAG`) and are read back when a request extends them, also after a restart.
 
 Measurements: see the table above.
+
+**Production, two slots generating at once (2026-12).** Two changes went live on 12-02, both leaving results unchanged (temperature 0, identical text):
+
+- **Skip padding-only tiles in grouped attention** (`01a4d8c`): with two slots generating, each draft often has about 4 tokens, so half of the 8 query rows per group are padding. An instance that computes only the real tiles is chosen; real rows run the same instructions in the same order (bit-identical), and the full instance compiles to the same machine code as before.
+- **Checkpoint anchor** `LLAMA_CKPT_ANCHOR=1` (`1a871bd`): keeps the checkpoint at the end of each session's first prompt, so an agent that reuses a long task prompt does not re-read it. In production, full re-reads went from 13 in 11 h to 8 in 36 h. Unset/0 = upstream eviction.
+
+Combined decode speed of both slots from the production logs (3 s per-slot rates; one sample = both slots within 1.6 s, summed, bucketed by the longer context). Before: 12-01 22:29 – 12-02 09:59; after: about 1.5 days from 12-02 11:04.
+
+| Longer context | Before, tok/s (samples) | After, tok/s (samples) | Change |
+|---|---:|---:|---:|
+| < 32K | 124.9 (29) | 141.9 (157) | +14% |
+| 32K–100K | 98.9 (111) | 106.5 (445) | +8% |
+| ≥ 100K | 85.3 (64) | 86.8 (1263) | flat |
+
+Real traffic, not a controlled test; the requests differ between the two periods and the < 32K "before" bucket is small.
